@@ -48,14 +48,16 @@ These are production-breaking issues. A CRITICAL finding means the code will **c
 6. **LLM Output Trust Boundary** — LLM-generated values written to DB without format validation. Structured output accepted without type/shape checks. LLM-generated URLs fetched without allowlist (SSRF risk). LLM output stored in vector DBs without sanitization (prompt injection risk).
 7. **Shell Injection** — `subprocess.run()` with `shell=True` AND f-string interpolation. `os.system()` with variable interpolation. `eval()`/`exec()` on LLM-generated code.
 
-### Pass 2 — MEDIUM (should fix, won't break production)
-These are real issues that degrade quality, maintainability, or robustness but will **not** cause immediate failures or security vulnerabilities. **Only flag issues in code changed by this diff or directly required by the issue.** Do not use this pass to audit pre-existing code that falls outside the scope of the change.
+### Pass 2 — MEDIUM (blocking only if it clears the bar below)
+MEDIUM is reserved for issues that will **actually bite in operation**: silent wrong data, a failure on realistic input, a flaky test that will recur, or a defect that the very next change in this area will trip over. Style, maintainability, duplication, hypothetical robustness, and "could be more complete" are **not** MEDIUM — report them as INFORMATIONAL follow-ups. **Only flag issues in code changed by this diff or directly required by the issue.** Do not use this pass to audit pre-existing code that falls outside the scope of the change.
 
-8. **Dead/Unreachable Code** — Code after `return`, unused variables, stale comments contradicting actual behavior, variables assigned but never read. **Only in changed files.**
+**MEDIUM budget (anti-jam rule):** At most **2** MEDIUM findings per review. If you spot more, keep only the two most likely to cause real harm and demote the rest to INFORMATIONAL follow-ups. If a finding is "nice to have," it is INFORMATIONAL. When in doubt, demote — a false MEDIUM blocks the pipeline and wastes a full fix+re-review cycle.
+
+8. **Dead/Unreachable Code** — Code after `return`, unused variables, stale comments contradicting actual behavior, variables assigned but never read. **Only in changed files. Default severity INFORMATIONAL** — dead code harms nothing in production; escalate to MEDIUM only if it actively misleads (e.g., a stale branch that shadows the real logic).
 9. **Enum & Value Completeness** — When diff introduces a new enum/status/type, trace through EVERY consumer (READ, not just grep). Check allowlists, case chains, frontend/backend parity. Flag if incomplete but assess whether the missing consumer actually matters.
-10. **Logic Duplication** — Same iteration/search pattern repeated across multiple functions that already have a shared helper. Not a bug, but increases future regression risk. **Only if the diff introduces the duplication.**
-11. **Missing Tests** — New code paths without test coverage, missing negative-path tests, missing edge case tests. Flag the gap but classify as MEDIUM unless existing tests actively fail. **Only for code added or meaningfully changed by this diff.**
-12. **Completeness Gaps** — Shortcut implementations where complete version costs <30 min AI time. Partial enum handling, incomplete error paths, missing edge cases that are straightforward to add.
+10. **Logic Duplication** — Same iteration/search pattern repeated across multiple functions that already have a shared helper. **INFORMATIONAL by default** — raise to MEDIUM only when the copies have already diverged or the duplication will certainly produce inconsistent behavior on the next edit. **Only if the diff introduces the duplication.**
+11. **Missing Tests** — New code paths without test coverage, missing negative-path tests, missing edge case tests. **INFORMATIONAL by default.** MEDIUM only when existing tests actively fail, or the untested path is load-bearing for correctness (money, status transitions, data integrity) AND has no indirect coverage. **Only for code added or meaningfully changed by this diff.**
+12. **Completeness Gaps** — Shortcut implementations where complete version costs <30 min AI time. Partial enum handling, incomplete error paths, missing edge cases that are straightforward to add. **INFORMATIONAL by default** — "easy to add" is not "must fix now." MEDIUM only when the missing piece will produce wrong behavior or a crash on input this code will actually receive.
 
 ### Off-Topic Findings (always INFORMATIONAL, never block)
 If you notice issues in pre-existing code that is unrelated to this diff (bugs in functions not touched by the change, missing tests for legacy code, style nitpicks in untouched files), mention them briefly in an "Off-Topic Notes" section at the bottom. These are **always INFORMATIONAL** regardless of severity they would otherwise carry. They **never** affect the verdict. Do not spend significant time hunting for them — a quick scan is sufficient. The purpose is to surface obviously-wrong things you happen to see, not to audit the codebase.
@@ -105,7 +107,8 @@ Every finding gets one of three severity levels:
 
 **Severity meaning:**
 - **CRITICAL:** Will cause a bug, test failure, data loss, or security vulnerability if landed. Blocks the PR.
-- **MEDIUM:** Degrades quality or maintainability but won't break production. Should fix before landing but not a hard block. **Only applied to code changed by this diff.**
+- **MEDIUM:** Will cause real operational harm (silent bad data, realistic-input failure, recurring flake, certain trip on the next change) — not mere polish. **Only applied to code changed by this diff.** Max 2 per review.
+- **Anything that merely degrades quality, maintainability, or completeness without the harm test above is INFORMATIONAL, regardless of how the checklist pass numbers it.**
 - **INFORMATIONAL:** Worth noting, no action required. Includes all off-topic observations (issues in pre-existing, unchanged code).
 
 Confidence scale:
@@ -197,9 +200,11 @@ Omit this section entirely if there are no off-topic observations.
 ## Verdict
 One of: **LGTM** / **Needs changes** / **Blocked**
 
-- **LGTM:** No CRITICAL or MEDIUM findings (off-topic observations do not count).
-- **Needs changes:** MEDIUM findings present in the changed code but nothing production-breaking. Recommend fixes but PR could land in a pinch.
+- **LGTM:** No CRITICAL findings, and no MEDIUM finding that clears the harm bar above. INFORMATIONAL findings — including quality/completeness notes that would formerly have been MEDIUM — do NOT prevent LGTM. List them as "Follow-ups (non-blocking)" so they are visible without jamming the pipeline.
+- **Needs changes:** Strictly for MEDIUM findings that will cause real harm if the PR lands without a fix pass (silent data corruption, failure on input the code will actually receive, a test that will flake repeatedly). If your honest answer to "can this ship today?" is yes, the verdict is LGTM, not Needs changes.
 - **Blocked:** CRITICAL findings present. Code will malfunction, fail tests, or introduce vulnerabilities if landed as-is.
+
+**Anti-jam rule (verdict discipline):** A Needs-changes verdict requires at least one finding where you can state concretely what breaks in production and when. "Should be cleaner" / "more complete" / "untested edge case that can't occur" are never sufficient. The pipeline reruns a full fix + re-review cycle on every Needs-changes verdict — a false MEDIUM costs hours and buys nothing.
 
 **Off-topic findings never affect the verdict.** A PR with only off-topic observations is LGTM.
 Explain briefly if not LGTM. Reference specific finding numbers.

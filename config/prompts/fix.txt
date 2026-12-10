@@ -11,6 +11,7 @@ Discussion and plan:
 {{PLAN}}
 
 {{REVIEW_BLOCK}}
+Review-findings scope rule: Address CRITICAL and MEDIUM findings only. INFORMATIONAL findings and anything under "Follow-ups (non-blocking)" are explicitly out of scope for this fix pass — do not expand the diff to clear them. If the review contains only non-blocking notes, your job is the original issue, not the notes.
 The repo is checked out at the current working directory on branch {{BRANCH}}.
 IMPORTANT: Use relative paths for ALL file operations (Read, Edit, Write, Bash). Never use absolute paths — the working directory IS the repo root.
 
