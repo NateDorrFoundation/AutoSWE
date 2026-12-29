@@ -165,6 +165,13 @@ ls -lt "${AUTOSWE_DIR:-}"/artifacts/reviews/
 - `[LABEL]` — Label changes
 - `[CATCHUP]` — `/catchup` pre-check, sync, conflict resolution and PR outcome
 
+### Log Review Scope and Public-Issue Safety
+
+- Focus log review on AutoSWE behavior for the current issue: queue state, branch selection, dispatch, review, and poller errors.
+- Do not inspect, quote, or disclose other projects' logs, issue bodies, code, or data. A project name in a log line is context, not a reason to investigate or report on that project.
+- GitHub issues and PRs are public. Assume anything pasted into an issue or PR is publicly visible; use only AutoSWE-safe evidence and redact credentials, tokens, private paths, and other project data before posting.
+- If diagnosing a log line requires reading another project's data, stop and ask before accessing or sharing it.
+
 ---
 
 ## Configuration Check
