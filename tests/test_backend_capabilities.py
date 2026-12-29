@@ -534,6 +534,161 @@ def _capture_claude_options(spec):
     return captured["options"]
 
 
+def _claude_post_tool_use_callback(options):
+    """Return the Task/TaskOutput PostToolUse callback from captured options."""
+    matchers = options.hooks["PostToolUse"]
+    assert len(matchers) == 1
+    assert matchers[0].matcher == "Task|TaskOutput"
+    assert len(matchers[0].hooks) == 1
+    return matchers[0].hooks[0]
+
+
+def test_claude_sets_two_mib_sdk_buffer():
+    """The SDK's default 1 MiB stdout frame limit must be raised explicitly."""
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
+    assert options.max_buffer_size == 2097152
+
+
+def test_claude_registers_task_output_post_tool_use_hook():
+    """Payload bounding is installed even without a can_use_tool callback."""
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
+    _claude_post_tool_use_callback(options)
+    assert "PreToolUse" not in options.hooks
+
+
+def test_claude_post_tool_use_hook_preserves_pre_tool_use():
+    """Adding payload bounding must not replace the permission hook."""
+    from autoswe.harness.backends.base import RunSpec
+
+    async def can_use_tool(_name, _input, _ctx):
+        return {"behavior": "allow"}
+
+    options = _capture_claude_options(
+        RunSpec(prompt="p", cwd="/tmp", mode="read_write", can_use_tool=can_use_tool)
+    )
+    _claude_post_tool_use_callback(options)
+    assert set(options.hooks) == {"PreToolUse", "PostToolUse"}
+    pre_tool_use = options.hooks["PreToolUse"]
+    assert len(pre_tool_use) == 1
+    assert pre_tool_use[0].matcher is None
+    assert len(pre_tool_use[0].hooks) == 1
+
+
+def test_claude_bounds_duplicated_task_output_without_mutating_input():
+    """Oversized output/result copies are bounded but schema and metadata remain."""
+    import asyncio
+    import copy
+    import json
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="read_write"))
+    callback = _claude_post_tool_use_callback(options)
+    transcript = "x" * (2 * 1024 * 1024)
+    response = {
+        "retrieval_status": "success",
+        "task": {
+            "task_id": "task-1",
+            "status": "completed",
+            "output": transcript,
+            "result": transcript,
+        },
+        "metadata": {"keep": True},
+    }
+    input_data = {"tool_response": response, "tool_name": "TaskOutput"}
+    original = copy.deepcopy(input_data)
+
+    hook_output = asyncio.run(callback(input_data, "tool-use-id", {"signal": None}))
+
+    assert hook_output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
+    bounded_task = bounded["task"]
+    for field in ("output", "result"):
+        assert len(bounded_task[field]) == cc._TASK_OUTPUT_STRING_LIMIT
+        assert bounded_task[field].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded_task["task_id"] == "task-1"
+    assert bounded_task["status"] == "completed"
+    assert bounded["retrieval_status"] == "success"
+    assert bounded["metadata"] == {"keep": True}
+    assert input_data == original
+    assert len(json.dumps(bounded)) < 2 * 1024 * 1024
+
+
+def test_claude_bounds_nested_task_payload_and_direct_string():
+    """Nested task containers and a direct string response are both bounded."""
+    import asyncio
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="read_write"))
+    callback = _claude_post_tool_use_callback(options)
+    transcript = "y" * (cc._TASK_OUTPUT_STRING_LIMIT + 100)
+    response = {
+        "task": [
+            {
+                "output": {"text": transcript},
+                "result": [transcript, {"nested": transcript}],
+            }
+        ],
+        "metadata": {"keep": "yes"},
+    }
+
+    hook_output = asyncio.run(
+        callback({"tool_response": response}, "tool-use-id", {"signal": None})
+    )
+    bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
+    nested_task = bounded["task"][0]
+    assert len(nested_task["output"]["text"]) == cc._TASK_OUTPUT_STRING_LIMIT
+    assert all(
+        len(item) == cc._TASK_OUTPUT_STRING_LIMIT
+        for item in (nested_task["result"][0], nested_task["result"][1]["nested"])
+    )
+    assert bounded["metadata"] == {"keep": "yes"}
+
+    direct = asyncio.run(
+        callback({"tool_response": transcript}, "tool-use-id", {"signal": None})
+    )
+    direct_bounded = direct["hookSpecificOutput"]["updatedToolOutput"]
+    assert isinstance(direct_bounded, str)
+    assert len(direct_bounded) == cc._TASK_OUTPUT_STRING_LIMIT
+
+
+def test_claude_post_tool_use_leaves_small_unrelated_and_malformed_inputs_alone():
+    """The hook is a no-op unless it actually bounds a supported payload."""
+    import asyncio
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
+    callback = _claude_post_tool_use_callback(options)
+    unrelated = "z" * (cc._TASK_OUTPUT_STRING_LIMIT + 1)
+    inputs = [
+        {},
+        None,
+        "not-a-dict",
+        {"tool_response": None},
+        {"tool_response": 42},
+        {"tool_response": "small"},
+        {"tool_response": ["small"]},
+        {"tool_response": {"task": {"output": "small", "result": "small"}}},
+        {"tool_response": {"other": unrelated}},
+        {
+            "tool_response": {
+                "task": {"output": "small", "description": unrelated}
+            }
+        },
+    ]
+    for input_data in inputs:
+        assert asyncio.run(callback(input_data, "tool-use-id", {"signal": None})) == {}
+
+
 def test_claude_wires_fork_session_flag_on_retry_spec():
     """fork_session=True + resume must reach ClaudeAgentOptions.fork_session=True."""
     from autoswe.harness.backends.base import RunSpec
