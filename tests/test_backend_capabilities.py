@@ -544,7 +544,7 @@ def _claude_post_tool_use_callback(options):
 
 
 def test_claude_sets_two_mib_sdk_buffer():
-    """The SDK's default 1 MiB stdout frame limit must be raised explicitly."""
+    """Retain the existing SDK setting; raw frames are bounded separately."""
     from autoswe.harness.backends.base import RunSpec
 
     options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
@@ -579,7 +579,7 @@ def test_claude_post_tool_use_hook_preserves_pre_tool_use():
 
 
 def test_claude_bounds_duplicated_task_output_without_mutating_input():
-    """Oversized output/result copies are bounded but schema and metadata remain."""
+    """Large duplicate copies are deduplicated, bounded, and metadata remains."""
     import asyncio
     import copy
     import json
@@ -608,9 +608,9 @@ def test_claude_bounds_duplicated_task_output_without_mutating_input():
     assert hook_output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
     bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
     bounded_task = bounded["task"]
-    for field in ("output", "result"):
-        assert len(bounded_task[field]) == cc._TASK_OUTPUT_STRING_LIMIT
-        assert bounded_task[field].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert len(bounded_task["output"]) == cc._TASK_OUTPUT_STRING_LIMIT
+    assert bounded_task["output"].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded_task["result"] == cc._TASK_OUTPUT_DUPLICATE_MARKER
     assert bounded_task["task_id"] == "task-1"
     assert bounded_task["status"] == "completed"
     assert bounded["retrieval_status"] == "success"

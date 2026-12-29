@@ -230,6 +230,39 @@ def test_run_fix_ok_false_is_failed_even_if_subtype_says_success(tmp_path):
     assert not finalize_calls, "ok=False must not reach _finalize_fix"
 
 
+def test_run_fix_sdk_frame_error_is_failed_without_finalizing(tmp_path):
+    """An undecodable SDK frame is a controlled failure, never a success."""
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness.coder import run_fix
+
+    finalize_calls = []
+
+    def fake_finalize(*args, **kwargs):
+        finalize_calls.append(1)
+        return _r("DONE: no changes detected")
+
+    stack = _patch_worktree(tmp_path)
+    stack.enter_context(_fetch_comments_patch())
+    stack.enter_context(patch("autoswe.vcs.worktree.get_merge_conflict_files", return_value=[]))
+    stack.enter_context(patch("autoswe.vcs.worktree.get_vcs", return_value=_fake_vcs()))
+    stack.enter_context(
+        patch(
+            "autoswe.harness.runner.run",
+            side_effect=ClaudeSDKError("bounded frame failure; retry"),
+        )
+    )
+    stack.enter_context(patch("autoswe.harness.coder._finalize_fix", side_effect=fake_finalize))
+    try:
+        result = run_fix(make_task(), cfg={})
+    finally:
+        stack.close()
+
+    assert result.done_content.startswith("FAILED:")
+    assert "bounded frame failure" in result.done_content
+    assert not finalize_calls
+
+
 # ---------------------------------------------------------------------------
 # Backend awareness (harness_cfg threading)
 
