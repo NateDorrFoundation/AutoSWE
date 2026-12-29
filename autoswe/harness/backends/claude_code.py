@@ -218,6 +218,88 @@ def _get_retryable_exceptions() -> tuple:
     return _RETRYABLE_SDK_EXCEPTIONS
 
 
+# ---------- Task/TaskOutput payload bounding (issue #351) ----------
+
+# A subagent transcript can be duplicated in both ``output`` and ``result``.
+# Keep each copy small enough that the hook's control response and the resulting
+# tool message stay well below the SDK's stdout frame limit.
+_TASK_OUTPUT_STRING_LIMIT = 32_000
+_TASK_OUTPUT_TRUNCATION_MARKER = "\n... [truncated]"
+_TASK_OUTPUT_PAYLOAD_KEYS = frozenset({"output", "result"})
+
+
+def _truncate_task_output_string(value: str) -> str:
+    """Bound one oversized transcript string, including its marker."""
+    if len(value) <= _TASK_OUTPUT_STRING_LIMIT:
+        return value
+    prefix_length = _TASK_OUTPUT_STRING_LIMIT - len(_TASK_OUTPUT_TRUNCATION_MARKER)
+    return value[:prefix_length] + _TASK_OUTPUT_TRUNCATION_MARKER
+
+
+def _bound_task_output_value(value, *, bound_strings: bool = False):
+    """Return ``(bounded_value, changed)`` without mutating *value*.
+
+    Strings are bounded only at the root of a direct string response or within
+    an ``output``/``result`` payload. Other fields are preserved verbatim. The
+    recursive copier reuses unchanged subtrees, so small responses do not get
+    rewritten by the PostToolUse hook.
+    """
+    if isinstance(value, str):
+        if not bound_strings:
+            return value, False
+        bounded = _truncate_task_output_string(value)
+        return bounded, bounded != value
+
+    if isinstance(value, dict):
+        changed = False
+        bounded_dict = {}
+        for key, item in value.items():
+            bounded_item, item_changed = _bound_task_output_value(
+                item,
+                bound_strings=bound_strings or key in _TASK_OUTPUT_PAYLOAD_KEYS,
+            )
+            bounded_dict[key] = bounded_item
+            changed = changed or item_changed
+        return (bounded_dict if changed else value), changed
+
+    if isinstance(value, list):
+        changed = False
+        bounded_items = []
+        for item in value:
+            bounded_item, item_changed = _bound_task_output_value(
+                item, bound_strings=bound_strings
+            )
+            bounded_items.append(bounded_item)
+            changed = changed or item_changed
+        return (bounded_items if changed else value), changed
+
+    return value, False
+
+
+async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
+    """Bound oversized Task/TaskOutput results for the CLI's next tool result."""
+    if not isinstance(input_data, dict) or "tool_response" not in input_data:
+        return {}
+
+    response = input_data["tool_response"]
+    try:
+        bounded, changed = _bound_task_output_value(
+            response, bound_strings=isinstance(response, str)
+        )
+    except (RecursionError, TypeError):
+        # Hooks must not turn a malformed tool response into a failed run.
+        return {}
+    if not changed:
+        return {}
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": bounded,
+        }
+    }
+
+
 # ---------- Tool-use helpers ----------
 
 
@@ -542,6 +624,7 @@ class ClaudeCodeBackend:
         from claude_agent_sdk import (  # deferred import: SDK may not be installed
             AssistantMessage,
             ClaudeAgentOptions,
+            HookMatcher,
             ResultMessage,
             ServerToolUseBlock,
             TextBlock,
@@ -617,6 +700,7 @@ class ClaudeCodeBackend:
             "allowed_tools": final_allowed,
             "disallowed_tools": _disallowed,
             "max_turns": spec.max_turns,
+            "max_buffer_size": 2 * 1024 * 1024,
             "model": spec.model or None,
             "cli_path": spec.cli_path or harness_cfg.get("cli_path"),
             "mcp_servers": spec.mcp_servers or {},
@@ -658,9 +742,18 @@ class ClaudeCodeBackend:
         options_kwargs["env"] = env
 
         # --- Setup phase: can_use_tool requires streaming prompt + hooks ---
+        # Bound Task/TaskOutput results on every run, not only runs that use
+        # can_use_tool. Keep this matcher separate from the permission hook so
+        # adding payload bounding cannot replace the existing PreToolUse hook.
+        hooks = {
+            "PostToolUse": [
+                HookMatcher(
+                    matcher="Task|TaskOutput",
+                    hooks=[_post_tool_use_bound_task_output],
+                )
+            ]
+        }
         if spec.can_use_tool is not None:
-            from claude_agent_sdk import HookMatcher  # deferred import: SDK may not be installed
-
             # Issue #190: the mode-derived tool list pre-approves every tool
             # this phase uses, so the SDK's CanUseToolShadowedWarning is a
             # false positive here — the CLI still routes user-interaction
@@ -677,9 +770,7 @@ class ClaudeCodeBackend:
                 return {"continue_": True}
 
             options_kwargs["can_use_tool"] = spec.can_use_tool
-            options_kwargs["hooks"] = {
-                "PreToolUse": [HookMatcher(matcher=None, hooks=[dummy_hook])]
-            }
+            hooks["PreToolUse"] = [HookMatcher(matcher=None, hooks=[dummy_hook])]
 
             async def _prompt_stream():
                 yield {"type": "user", "message": {"role": "user", "content": spec.prompt}}
@@ -688,6 +779,7 @@ class ClaudeCodeBackend:
         else:
             prompt_source = spec.prompt
 
+        options_kwargs["hooks"] = hooks
         options = ClaudeAgentOptions(**options_kwargs)
 
         # --- Single message-processing loop ---
