@@ -774,8 +774,9 @@ def test_load_config_minimal_posting_file_true(isolated_autoswe_dir):
     assert cfg["MINIMAL_POSTING"] is True
 
 
-def test_load_config_auto_purge_default_false(isolated_autoswe_dir):
+def test_load_config_auto_purge_default_false(isolated_autoswe_dir, monkeypatch):
     """AUTO_PURGE_BRANCHES defaults to False when not set (opt-in)."""
+    monkeypatch.delenv("AUTO_PURGE_BRANCHES", raising=False)
     from autoswe.core.config import load_config
 
     cfg = load_config()

@@ -314,6 +314,24 @@ TRANSITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "fix_sdk_frame_error_fails",
+        "description": (
+            "A bounded Claude SDK frame failure reaches the coder's controlled "
+            "FAILED path instead of finalizing a partial or successful fix."
+        ),
+        "start": {
+            "issue": {"body": "/fix"},
+            "queue_task": None,
+        },
+        "meta": {"claude_frame_error": "bounded frame failure; retry"},
+        "git_calls": ["create_worktree"],
+        "expect": {
+            "label_after": "autoswe:failed",
+            "autoswe_status": "failed",
+            "comment_contains": ["Failed:", "/retry"],
+        },
+    },
+    {
         "name": "fix_max_turns_no_work_fails",
         "description": (
             "The fix agent hits its turn budget (error_max_turns) but leaves no "
