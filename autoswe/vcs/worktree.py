@@ -860,6 +860,16 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
     """
     repo_cfg = {"owner": owner, "repo": repo, "token": "", "provider": provider}
     branch = get_vcs(repo_cfg).branch_name(issue_num)
+    if base_branch == branch:
+        error = f"refusing to sync {branch} into itself"
+        log(f"[WORKTREE] {error}")
+        return {
+            "synced": False,
+            "conflict": False,
+            "branch": branch,
+            "ahead": 0,
+            "error": error,
+        }
     strategy = (cfg or {}).get("SYNC_STRATEGY", "merge")
     dbg.debug("WORKTREE: sync_branch %s onto origin/%s (strategy=%s)", branch, base_branch, strategy)
 

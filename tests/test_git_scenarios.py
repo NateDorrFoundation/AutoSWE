@@ -1399,6 +1399,44 @@ class TestCatchup:
 
 
 # ------------------------------------------------------------------
+# Group J: sync branch selection
+# ------------------------------------------------------------------
+
+
+class TestSyncBranchSelection:
+    def test_bare_sync_fallback_recreates_worktree_without_losing_feature(self, git_world: GitWorld):
+        """A missing worktree is recreated from the existing remote feature branch."""
+        world = git_world
+        world.init_remote(initial_files={"README.md": "base\n"})
+        world.make_main_clone()
+        world.add_remote_branch("autoswe/issue-1")
+        world.push_commit_to_remote(
+            "autoswe/issue-1", {"feature.txt": "feature\n"}, "feature work",
+        )
+        world.push_commit_to_remote(
+            "main", {"base.txt": "base update\n"}, "base update",
+        )
+        assert not world.worktree_path_for(1).exists()
+
+        task = {
+            "id": "gh:test_testrepo_1", "owner": world.owner, "repo": world.repo,
+            "issue_number": 1, "title": "Sync branch selection", "body": "",
+            "_token": "fake-token", "base_branch": "main",
+            "plan_branch": "autoswe/issue-1",
+        }
+        result = run_mod._run_sync(
+            task, {"provider": "github", "pat": "fake-token"}, world.cfg(), None,
+        )
+
+        assert result.done_content.startswith("DONE_SUMMARY"), result.done_content
+        assert "origin/main" in result.done_content
+        wt = world.worktree_path_for(1)
+        assert (wt / "feature.txt").read_text(encoding="utf-8") == "feature\n"
+        assert (wt / "base.txt").read_text(encoding="utf-8") == "base update\n"
+        assert task["plan_branch"] == "autoswe/issue-1"
+
+
+# ------------------------------------------------------------------
 # Group K: antigravity read-only rollback backstop (issue #320 Phase 3)
 # ------------------------------------------------------------------
 

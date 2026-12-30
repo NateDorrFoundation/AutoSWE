@@ -298,6 +298,28 @@ def test_run_review_ignores_work_branch_as_diff_base(tmp_path, mock_gh_post_comm
     assert "origin/autoswe/issue-350" not in prompts[0]
 
 
+def test_run_review_rejects_self_valued_base_before_git(tmp_path, mock_gh_post_comment):
+    """A configured base equal to HEAD's work branch is never diffed."""
+    from autoswe.harness import reviewer
+
+    task = make_task()
+    task["base_branch"] = "autoswe/issue-1"
+    with (
+        patch("autoswe.harness.reviewer._run_git") as mock_git,
+        patch("autoswe.harness.reviewer.worktree_path") as mock_path,
+        patch("autoswe.harness.reviewer.create_worktree") as mock_create,
+        patch("autoswe.harness.runner.run") as mock_run,
+    ):
+        result = reviewer.run_review(task, {}, {"GITHUB_TOKEN": "tok"})
+
+    assert result.done_content.startswith("FAILED:")
+    assert "work branch" in result.done_content
+    mock_git.assert_not_called()
+    mock_path.assert_not_called()
+    mock_create.assert_not_called()
+    mock_run.assert_not_called()
+
+
 def test_run_review_self_plan_branch_produces_master_diff(tmp_path, mock_gh_post_comment):
     """The self-branch regression produces a real, non-empty master diff."""
     from autoswe.harness import reviewer
@@ -309,18 +331,28 @@ def test_run_review_self_plan_branch_produces_master_diff(tmp_path, mock_gh_post
     (wt / "file.txt").write_text("base\n", encoding="utf-8")
     _git(wt, ["add", "file.txt"])
     _git(wt, ["commit", "-m", "base content"])
-    base_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
-
     _git(wt, ["checkout", "-b", "autoswe/issue-350"])
     (wt / "file.txt").write_text("base\nfeature change\n", encoding="utf-8")
     _git(wt, ["add", "file.txt"])
     _git(wt, ["commit", "-m", "feature change"])
     feature_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
-    _git(wt, ["update-ref", "refs/remotes/origin/master", base_sha])
+
+    # Advance master after the feature branch was cut.  A correct three-dot
+    # diff must not include this base-only commit.
+    _git(wt, ["checkout", "master"])
+    (wt / "base-only.txt").write_text("base only\n", encoding="utf-8")
+    _git(wt, ["add", "base-only.txt"])
+    _git(wt, ["commit", "-m", "base only change"])
+    master_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
+    _git(wt, ["checkout", "autoswe/issue-350"])
+    _git(wt, ["update-ref", "refs/remotes/origin/master", master_sha])
     _git(wt, ["update-ref", "refs/remotes/origin/autoswe/issue-350", feature_sha])
 
     # This is the empty diff that caused the reported review failure.
     assert reviewer._run_git(wt, ["diff", "origin/autoswe/issue-350...HEAD"]) == ""
+    master_diff = reviewer._run_git(wt, ["diff", "origin/master...HEAD"])
+    assert "+feature change" in master_diff
+    assert "base only" not in master_diff
 
     task = make_task()
     task.update({
@@ -355,6 +387,74 @@ def test_run_review_self_plan_branch_produces_master_diff(tmp_path, mock_gh_post
     assert "origin/master" in prompts[0]
     assert "1 file changed" in prompts[0]
     assert "+feature change" in prompts[0]
+
+
+def test_run_review_real_git_pinned_docs_base(tmp_path, mock_gh_post_comment):
+    """A genuine docs fork base keeps its merge-base diff, not master's."""
+    from autoswe.harness import reviewer
+
+    wt = tmp_path / "repo"
+    wt.mkdir()
+    _git_init(wt, "initial")
+    _git(wt, ["branch", "-M", "master"])
+    (wt / "file.txt").write_text("base\n", encoding="utf-8")
+    _git(wt, ["add", "file.txt"])
+    _git(wt, ["commit", "-m", "base content"])
+
+    _git(wt, ["checkout", "-b", "docs"])
+    (wt / "docs-only.txt").write_text("docs only\n", encoding="utf-8")
+    _git(wt, ["add", "docs-only.txt"])
+    _git(wt, ["commit", "-m", "docs only change"])
+    docs_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
+
+    _git(wt, ["checkout", "-b", "autoswe/issue-350"])
+    (wt / "file.txt").write_text("base\nfeature change\n", encoding="utf-8")
+    _git(wt, ["add", "file.txt"])
+    _git(wt, ["commit", "-m", "feature change"])
+    feature_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
+
+    _git(wt, ["checkout", "master"])
+    (wt / "master-only.txt").write_text("master only\n", encoding="utf-8")
+    _git(wt, ["add", "master-only.txt"])
+    _git(wt, ["commit", "-m", "master only change"])
+    master_sha = reviewer._run_git(wt, ["rev-parse", "HEAD"])
+    _git(wt, ["checkout", "autoswe/issue-350"])
+    _git(wt, ["update-ref", "refs/remotes/origin/master", master_sha])
+    _git(wt, ["update-ref", "refs/remotes/origin/docs", docs_sha])
+    _git(wt, ["update-ref", "refs/remotes/origin/autoswe/issue-350", feature_sha])
+
+    task = make_task()
+    task.update({
+        "id": "o/r#350", "issue_number": 350, "plan_branch": "docs",
+    })
+    git_calls = []
+    prompts = []
+    original_run_git = reviewer._run_git
+
+    def recording_git(wt_arg, args):
+        git_calls.append(args)
+        return original_run_git(wt_arg, args)
+
+    def fake_run(prompt, **kwargs):
+        prompts.append(prompt)
+        return _r("LGTM")
+
+    reviews_dir = tmp_path / "reviews"
+    reviews_dir.mkdir()
+    with patch("autoswe.harness.reviewer._get_reviews_dir", return_value=reviews_dir):
+        with patch("autoswe.harness.reviewer._run_git", side_effect=recording_git):
+            with FETCH_COMMENTS_PATCH:
+                with patch("autoswe.harness.runner.run", side_effect=fake_run):
+                    reviewer.run_review(task, {}, {"GITHUB_TOKEN": "tok"}, wt=wt)
+
+    diff_args = [args for args in git_calls if "diff" in args]
+    assert len(diff_args) == 2
+    assert all("origin/docs...HEAD" in args for args in diff_args)
+    assert all("origin/master...HEAD" not in args for args in diff_args)
+    assert "origin/docs" in prompts[0]
+    assert "+feature change" in prompts[0]
+    assert "docs only" not in prompts[0]
+    assert "master only" not in prompts[0]
 
 
 def test_run_review_includes_plan_from_comments(tmp_path, mock_gh_post_comment):

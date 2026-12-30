@@ -76,7 +76,7 @@ The exclude is written in **two places** so it is always present: at the end of
 
 ### `sync_branch(wt, owner, repo, issue_num, base_branch, provider, cfg)`
 
-Strategy is controlled by `cfg["SYNC_STRATEGY"]` (default: `"merge"`).
+Strategy is controlled by `cfg["SYNC_STRATEGY"]` (default: `"merge"`). If `base_branch` equals the generated work branch, the function returns an unsuccessful sync result with an error before checking or completing an in-progress operation and before fetch, reset, merge/rebase, or push. This defense-in-depth guard covers both strategies and all callers.
 
 **Merge strategy** (`SYNC_STRATEGY=merge`, default):
 
