@@ -51,6 +51,10 @@ A label is never a steering input (`labels.md`).
 
 `count_running_jobs()` counts `.pid` files in `running/` whose processes are actually alive; the dispatch loop breaks immediately once `count >= MAX_CONCURRENT` (default 1). Stale PID files (dead processes) are auto-cleaned. Additionally `is_repo_locked(owner, repo, provider)` blocks a second task in the same repo from running concurrently (matches the slug-prefix `.pid` pattern).
 
+PID creation is exclusive and never replaces a live PID. A dispatch that cannot acquire ownership returns without running and is not counted as processed. The dispatch entry is persisted before the PID is released, including the error transition, so a new poller cannot observe a stale pre-dispatch snapshot after the lock disappears. If persistence fails, the PID is left for orphan recovery rather than unsafe release.
+
+A regular poller treats a live per-slug PID as a cycle-wide deferral: it skips that slug's decision, dispatch, queue reconciliation, backfill, closed/reopened/heal logic, welcome write, and label mirror. The deferral remains for that cycle even if the worker finishes; normal transitions resume on a later cycle with fresh state. Other slugs are not blocked by this per-slug deferral, while the existing repository lock still prevents concurrent dispatch in the same repository.
+
 ## `MAX_ATTEMPTS` Per Issue
 
 `attempt_count` is a **retry budget**: it bounds how many times work that keeps failing gets re-run, not how many phases an issue goes through. `decide()` computes it per restart as follows:

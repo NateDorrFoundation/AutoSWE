@@ -70,32 +70,58 @@ def load_queue() -> dict:
         return lq.queue
 
 
-def save_queue(queue: dict) -> None:
-    """Re-acquire the lock, merge *queue* onto the on-disk state, save, release.
+def save_queue(
+    queue: dict,
+    *,
+    baseline: dict | None = None,
+    protected_slugs: set[str] | None = None,
+) -> None:
+    """Merge queue changes onto the latest on-disk state under the queue lock.
 
-    *queue* is the caller's in-memory snapshot loaded via :func:`load_queue` and
-    mutated during the (lock-free) dispatch phase. Because the lock is released
-    across the agent run (issue #173 F-12), a concurrent poller may have written
-    to the same file while we worked. We therefore merge against a *fresh* read
-    of the on-disk state rather than replacing it wholesale:
+    ``baseline`` is the cycle-start snapshot.  When it is supplied, an entry
+    equal to its baseline is left untouched, and a changed entry is merged by
+    field: fields changed by the caller win, while unchanged fields retain a
+    concurrent writer's value.  ``protected_slugs`` are deferred slugs and are
+    never written, even if their in-memory snapshots changed.
 
-    * A slug the caller never touched is untouched (concurrent adds survive).
-    * A slug the caller *did* touch: the caller's entry wins for the
-      dispatch/status fields it owns (a given slug is dispatched by at most one
-      poller at a time, guarded by the per-slug PID lock), BUT the append-only
-      ``bot_comment_ids`` list is **unioned** with the on-disk value so
-      comment IDs a concurrent poller appended between our load and save are
-      not clobbered. (``bot_comment_ids`` is the one field written outside the
-      PID guard — by the self-healing backfill and welcome paths — so a plain
-      last-writer-wins whole-entry overwrite would silently drop those IDs.)
+    Without ``baseline`` the original whole-entry merge behavior is retained
+    for callers outside the poll cycle.  In both modes, ``bot_comment_ids`` is
+    append-only and is unioned with the latest value so concurrent comment
+    bookkeeping is not lost.
     """
+    protected = protected_slugs or set()
     with LockedQueue() as lq:
         for slug, entry in queue.items():
+            if slug in protected:
+                continue
+
             on_disk = lq.queue.get(slug)
+            base = baseline.get(slug) if baseline is not None else None
+            if baseline is not None and base is not None and entry == base:
+                # Do not turn an unchanged stale snapshot into a write.  This
+                # is what prevents an old queue entry from overwriting a
+                # targeted worker's terminal transition.
+                continue
+
+            if baseline is None:
+                # Backwards-compatible behavior for direct save_queue users.
+                merged = dict(entry)
+            elif on_disk is None:
+                merged = dict(entry)
+            else:
+                merged = dict(on_disk)
+                if base is not None:
+                    # Preserve explicit removals unless another writer changed
+                    # the same field after our baseline was taken.
+                    for key, old_value in base.items():
+                        if key not in entry and merged.get(key) == old_value:
+                            merged.pop(key, None)
+                for key, value in entry.items():
+                    if base is None or key not in base or value != base[key]:
+                        merged[key] = value
+
             if on_disk is not None:
-                # Preserve the caller's authoritative dispatch/status fields
-                # while unioning the append-only comment-ID set.
                 ours = list(entry.get("bot_comment_ids") or [])
                 theirs = list(on_disk.get("bot_comment_ids") or [])
-                entry["bot_comment_ids"] = list(dict.fromkeys(ours + theirs))
-            lq.queue[slug] = entry
+                merged["bot_comment_ids"] = list(dict.fromkeys(ours + theirs))
+            lq.queue[slug] = merged

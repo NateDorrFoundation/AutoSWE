@@ -1,0 +1,225 @@
+"""Regressions for a regular poller overlapping an active dispatch."""
+
+import json
+import os
+from copy import deepcopy
+
+import autoswe.core.config as cfg_mod
+import autoswe.orch.loop as loop_mod
+import autoswe.providers.factory as factory_mod
+from autoswe.core.queue_store import LockedQueue, load_queue, save_queue
+from autoswe.orch.types import Action, ApiState
+from autoswe.providers.base import NormalizedComment, NormalizedIssue
+
+SLUG = "gh:owner_repo_1"
+
+
+def _seed_poll(isolated_autoswe_dir, monkeypatch):
+    task = {
+        "id": SLUG,
+        "owner": "owner",
+        "repo": "repo",
+        "issue_number": 1,
+        "title": "Test issue",
+        "body": "Fix this",
+        "autoswe_status": "planned",
+        "base_branch": "main",
+        "provider": "github",
+        "suppress_welcome": True,
+        "pr_number": None,
+        "session_id": "session-1",
+        "first_dispatched_at": "2026-01-01T00:00:00Z",
+        "last_dispatched_command": "/plan",
+        "last_dispatched_command_id": 10,
+        "last_consumed_reply_id": 10,
+        "bot_comment_ids": [12],
+        "last_synced": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "attempt_count": 1,
+        "gh_closed": False,
+    }
+    with LockedQueue() as lq:
+        lq.queue[SLUG] = task
+
+    repos_path = isolated_autoswe_dir / "config" / "repos.json"
+    repos_path.write_text(json.dumps({
+        "owner/repo": {"provider": "github", "pat": "fake", "base_branch": "main"}
+    }))
+
+    running = isolated_autoswe_dir / "running"
+    pid_path = running / "gh_owner_repo_1.pid"
+    pid_path.write_text(str(os.getpid()))
+    monkeypatch.setattr(loop_mod, "RUNNING_DIR", running)
+    monkeypatch.setattr(cfg_mod, "RUNNING_DIR", running)
+    return pid_path
+
+
+def _api_state(status="fixing"):
+    return ApiState(
+        issue=NormalizedIssue(
+            number=1,
+            title="Test issue",
+            body="Fix this",
+            owner="owner",
+            repo="repo",
+            state="open",
+            is_pull_request=False,
+            labels=[f"autoswe:{status}"],
+            status=status,
+            last_updated="2026-01-01T00:00:00Z",
+        ),
+        comments=(
+            NormalizedComment(
+                body="/plan", created_at="2026-01-01T01:00:00Z",
+                author_login="OWNER", id=10,
+            ),
+            NormalizedComment(
+                body="/fix", created_at="2026-01-01T02:00:00Z",
+                author_login="OWNER", id=11,
+            ),
+            NormalizedComment(
+                body="Dispatching fix", created_at="2026-01-01T03:00:00Z",
+                author_login="BOT", id=12, is_bot=True,
+            ),
+        ),
+    )
+
+
+class _Tracker:
+    def __init__(self):
+        self.status_writes = []
+        self.clear_writes = []
+
+    def set_status(self, issue_number, label):
+        self.status_writes.append((issue_number, label))
+
+    def clear_status(self, issue_number):
+        self.clear_writes.append(issue_number)
+
+    def fetch_comments(self, *args, **kwargs):
+        return []
+
+    def post_comment(self, *args, **kwargs):
+        return None
+
+
+def _install_fakes(monkeypatch, tracker, api_state, on_read=None):
+    monkeypatch.setattr(loop_mod, "get_tracker", lambda repo_cfg: tracker)
+    monkeypatch.setattr(factory_mod, "get_tracker", lambda repo_cfg: tracker)
+
+    def fake_read_api(*args, **kwargs):
+        if on_read is not None:
+            on_read()
+        return {1: api_state}
+
+    monkeypatch.setattr(loop_mod, "read_api", fake_read_api)
+    decisions = []
+
+    def fake_decide(world):
+        decisions.append(world.task.slug)
+        return Action(kind="noop", slug=world.task.slug)
+
+    monkeypatch.setattr(loop_mod, "decide", fake_decide)
+    dispatches = []
+
+    def fake_dispatch(*args, **kwargs):
+        dispatches.append(args[0].slug)
+
+    monkeypatch.setattr(loop_mod, "_dispatch_task", fake_dispatch)
+    return decisions, dispatches
+
+
+def _cfg(tmp_path):
+    return {
+        "MAX_CONCURRENT": 1,
+        "SILENT_REPORTING": True,
+        "WORKTREE_DIR": str(tmp_path / "worktrees"),
+    }
+
+
+def test_regular_poll_defers_active_slug_and_preserves_completion(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    tracker = _Tracker()
+
+    def complete_targeted_worker():
+        # The targeted dispatch has saved its terminal state and released its
+        # lock while the regular poller is still using its old snapshot.
+        with LockedQueue() as lq:
+            lq.queue[SLUG]["autoswe_status"] = "fixed"
+            lq.queue[SLUG]["last_dispatched_command"] = "/fix"
+            lq.queue[SLUG]["last_dispatched_command_id"] = 11
+            lq.queue[SLUG]["last_consumed_reply_id"] = 11
+        pid_path.unlink()
+
+    decisions, dispatches = _install_fakes(
+        monkeypatch, tracker, _api_state("fixing"), complete_targeted_worker,
+    )
+
+    loop_mod.poll(_cfg(tmp_path), mode="full", repo_filter="owner/repo")
+
+    assert decisions == []
+    assert dispatches == []
+    assert tracker.status_writes == []
+    assert tracker.clear_writes == []
+    assert load_queue()[SLUG]["autoswe_status"] == "fixed"
+
+
+def test_regular_poll_resumes_label_mirror_after_worker_completes(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.unlink()
+    with LockedQueue() as lq:
+        lq.queue[SLUG]["autoswe_status"] = "fixed"
+
+    tracker = _Tracker()
+    _install_fakes(monkeypatch, tracker, _api_state("planned"))
+
+    loop_mod.poll(_cfg(tmp_path), mode="full", repo_filter="owner/repo")
+
+    assert tracker.status_writes == [(1, "autoswe:fixed")]
+
+
+def test_cycle_baseline_protects_active_entry_and_merges_other_changes(
+    isolated_autoswe_dir,
+):
+    active = "gh:active"
+    other = "gh:other"
+    with LockedQueue() as lq:
+        lq.queue[active] = {
+            "id": active, "autoswe_status": "planned", "title": "original",
+            "bot_comment_ids": [1], "last_synced": "old",
+        }
+        lq.queue[other] = {
+            "id": other, "autoswe_status": "planned", "title": "other",
+            "bot_comment_ids": [1], "last_synced": "old",
+        }
+
+    baseline = load_queue()
+    patch = deepcopy(baseline)
+    patch[active]["title"] = "stale title"
+    patch[other]["last_synced"] = "new"
+
+    # A targeted worker finishes while the regular cycle has its snapshot.
+    with LockedQueue() as lq:
+        lq.queue[active].update({
+            "autoswe_status": "fixed", "bot_comment_ids": [1, 2],
+        })
+        lq.queue[other].update({
+            "autoswe_status": "fixed", "bot_comment_ids": [1, 2],
+        })
+
+    save_queue(patch, baseline=baseline, protected_slugs={active})
+    saved = load_queue()
+
+    # Protected entries are not overwritten, even by a changed snapshot.
+    assert saved[active]["autoswe_status"] == "fixed"
+    assert saved[active]["title"] == "original"
+    assert saved[active]["bot_comment_ids"] == [1, 2]
+    # The unrelated entry still gets our field change without losing the
+    # concurrent terminal status or comment ID.
+    assert saved[other]["autoswe_status"] == "fixed"
+    assert saved[other]["last_synced"] == "new"
+    assert saved[other]["bot_comment_ids"] == [1, 2]

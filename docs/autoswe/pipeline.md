@@ -10,6 +10,8 @@ autoSWE runs from cron. Each run does two things, in order:
 
 Labels (`autoswe:*`) are written at the end of each step so a human can see state. They are never read back to decide anything.
 
+A regular poll cycle defers any slug with a live dispatch PID for the whole cycle. It does not make decisions, dispatch, reconcile, or write labels for that slug from its old snapshot; unrelated slugs continue normally. The next cycle can reconcile the slug after the targeted worker has saved its result and released the lock.
+
 ```
 CRON (e.g. every 10 min)
   → poller.sh (flock) / poller.ps1 (named mutex)   # one run at a time
@@ -25,7 +27,7 @@ CRON (e.g. every 10 min)
                c. run(action, world)                # Layer B — agent handler (backend dispatch)
                d. emit(action, result, world)       # Layer C — Action+Result → Effects
                e. apply_effect() per effect          # adapter → API calls
-               f. release PID file
+               f. save dispatch entry; release PID file
             4. Backfill bot_comment_ids              # self-heal first poll after wipe
             5. gh_closed detection & label mirror
             5b. auto-purge gone remote branches      # opt-in: AUTO_PURGE_BRANCHES
@@ -76,6 +78,7 @@ For each repo in `repos.json` (or auto-discovered owned repos):
 1. **Fetch API state** via `read_api(tracker, repo_cfg, cfg, bot_ids, prev_updated, force_fetch)` — the provider adapter fetches issues and comments, producing `ApiState` objects keyed by issue number. Comments carry `id` and `is_bot` set from `bot_comment_ids` membership (or body marker fallback). For issues whose `last_updated` timestamp matches the stored value (and are not in `force_fetch`), the comment fetch is skipped — `comments_fetched=False` and `comments` is empty. This avoids N API calls per poll for idle issues.
 
 2. **For each open issue** (skipping PRs and closed issues):
+   - If the slug has a live dispatch PID, defer it for the rest of this cycle before queue reconciliation or `decide()`.
    - Ensure queue entry exists (`_ensure_queue_entry`), upserting title/body/base_branch.
    - Build `TaskState` + `World` from queue entry and API snapshot. `_build_poll_task` also calls `providers.adapter.read_ci(vcs, task_entry, cfg, repo_cfg)` to populate `World.ci` (issue #245 plan §2.2): eligible only when `autoswe_status` is one of `CI_WATCH_STATUSES` (`fixed`, `shipped`, `synced`, `ci_failed`) and a branch resolves, gated by `CI_WATCH` (default on), and throttled by `CI_POLL_INTERVAL_SEC` (default 120s) against the persisted `ci_last_checked` watermark on the queue entry. `World.ci=None` means "not consulted this cycle" — ineligible, disabled, or throttled — distinct from an actual `CIStatus`. A real read caches `ci_status`/`ci_last_checked` on the queue entry for `/sync` and `queue status` to render (`providers.adapter.render_ci_status`). `decide()` consumes `World.ci` for a task resting in a watched status with no slash command this poll — see `labels.md` (`ci_failed`). With `AUTO_FIX_ON_GATE_FAILURE` on (default), a red build auto-dispatches a `/fix` (`Action(kind="fix", trigger="ci")`, bounded by the four brakes in `safeguards.md`) instead of only flipping status/comments; `AUTO_FIX_ON_GATE_FAILURE=false` downgrades a repo back to the detect-and-park-only behaviour. A CI-triggered fix's failure text (`VCSProvider.get_ci_failures`) is fetched lazily in Layer B (`orch/run.py`), not here — the read cycle stays a single `get_ci_status` call per watched task per throttle interval. The same switch and budget (`gate_attempt_count`) also drive the local post-fix test gate's auto-fix (`test_failed` — issue #245 plan §2.5), which needs no read step since the failure is already known when the task lands there.
 
@@ -94,7 +97,7 @@ When `World.ci.state == "success"` and the task has `pr_deferred=True` (a prior 
 For each non-noop `Action`:
 
 ```
-1. Create running/{slug}.pid          # concurrency gate
+1. Create running/{slug}.pid exclusively  # concurrency gate
 2. Set RUNNING status + autoswe:* label # mirror for humans
 3. Post progress comment              # "Dispatching `/plan`…"
 4. result = run(action, world)        # Layer B — agent handler (backend dispatch)
@@ -103,7 +106,7 @@ For each non-noop `Action`:
      post_comment → progress.finalize()   # update sticky comment in-place
      other → apply_effect()               # adapter → API call
 7. _finalize_handler()                # done files, watermarks, transient cleanup
-8. Delete PID file
+8. Persist the dispatch entry, then delete the PID file
 ```
 
 The **progress comment** (via `tracking.progress.ProgressComment`) is a sticky comment: created with the dispatch status text, updated during the Claude run, then finalized with the completion/failure message. The comment ID is tracked in `bot_comment_ids` and in the per-dispatch `progress_comment_id`. A clean return clears `progress_comment_id`; if the dispatch **crashes**, it survives so a later `/retry` (from the `error` state) re-uses that same comment via `ProgressComment.adopt()` instead of starting a fresh one. When the run emits a todo list (via `TodoWrite` or `TaskCreate`/`TaskUpdate`), the comment body is rendered as a structured **Todo List** + **Last Command** markdown block instead of a bare tool-name string. When a clarifying question is posted mid-run (the `AskUserQuestion` interception), the sticky is **frozen** on the question (`ProgressComment.freeze()`): later tool events are gated off and `drain()` can no longer clobber the posted question with a raw tool event (issue #184). The SDK-internal `StructuredOutput` tool never renders as progress at all.
@@ -169,4 +172,6 @@ After all dispatches in a cycle:
 
 4. **Auto-purge of gone remote branches** (opt-in, `AUTO_PURGE_BRANCHES=true`) — The heartbeat's "loose" cleanup for issue #177. Per repo, the loop builds the set of in-flight issue numbers (tasks holding a live PID file) and calls `purge_gone_branches()`, which runs one `git fetch --prune` on the `_main/` clone and then removes any `issue-{N}/` worktree dir + local `autoswe/issue-{N}` branch whose `origin/autoswe/issue-{N}` no longer exists on the remote (e.g. a merged-and-auto-deleted PR). Two integrity guards are always applied: in-flight tasks are skipped, and dirty worktrees are left in place. A failed `fetch --prune` makes the step a no-op, and any per-repo failure is logged without aborting the cycle. Only the worktree dir + local branch are removed; `queue.json` is left to the separate `queue prune` job. See [git-worktrees.md](git-worktrees.md).
 
-5. **Welcome comments** — `_post_pending_welcomes()` posts the welcome message to newly discovered issues, capturing the returned comment ID in `welcome_comment_id` and `bot_comment_ids`.
+5. **Welcome comments** — `_post_pending_welcomes()` posts the welcome message to newly discovered issues, capturing the returned comment ID in `welcome_comment_id` and `bot_comment_ids`. Deferred active slugs are skipped.
+
+6. **Concurrency-safe queue persistence** — The cycle keeps a deep copy of its starting queue and a set of deferred active slugs. The final `save_queue()` skips deferred entries, leaves entries unchanged from the baseline alone, and merges only changed fields for other entries into the latest locked on-disk state. Thus an old `planned` snapshot cannot overwrite a targeted worker's `fixed`/`error` transition or advance old command watermarks. `bot_comment_ids` remains a union of both writers. A slug deferred during this cycle is intentionally left for the next cycle even if its PID disappears mid-cycle.

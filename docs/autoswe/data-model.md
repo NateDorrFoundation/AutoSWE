@@ -4,6 +4,8 @@
 
 Stored at `data/queue.json`. Managed via `LockedQueue` (cross-platform file lock via `portalocker`). A dict keyed by task slug.
 
+Poll cycles use a starting snapshot plus protected slugs when saving. Unchanged stale entries are not written, changed entries merge field-by-field with the latest locked state, and active-dispatch slugs are excluded entirely. This prevents a regular poller from restoring an old status or command watermark over a targeted worker's newer entry; `bot_comment_ids` is still unioned for concurrent append-only updates.
+
 This file is **the source of truth for what autoSWE runs**. The poll loop writes it from issue comments; dispatch reads it. It is *also*, today, the de-facto history store — the poll loop upserts every issue it sees and never deletes a task, so `queue.json` accumulates COMPLETED (`fixed`/`synced`/`shipped`/`reviewed`)/`skipped`/`gh_closed` tasks indefinitely. The dispatch loop ignores those (only dispatches non-noop Actions), so they're harmless, but the file grows without bound. (Direction: the run map should only carry actionable tasks; long-term history, if it's wanted, belongs in a separate store or a periodic prune. See `debugging.md` for a manual prune.)
 
 ### The state field: `autoswe_status`
@@ -345,7 +347,7 @@ class PRResult:
 
 ### `running/{slug_to_filename(slug)}.pid`
 
-One line: the process PID. Created before the handler runs, deleted after. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`). Stale PID files (dead processes) are auto-cleaned.
+One line: the process PID. Created exclusively before the handler runs and never overwritten while live. The dispatch entry is saved before the PID is deleted, so the lock remains authoritative through the terminal/error queue transition. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`); stale PID files (dead processes) are auto-cleaned. A live PID defers its slug for the rest of a regular poll cycle, and normal reconciliation resumes after the worker saves and releases it.
 
 ### `running/{slug_to_filename(slug)}.done`
 

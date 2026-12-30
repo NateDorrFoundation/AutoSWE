@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -249,6 +250,18 @@ def _is_task_running(slug: str) -> bool:
         return False
 
 
+def _release_dispatch_pid(slug: str) -> None:
+    """Release only the PID owned by this process, if it is still present."""
+    pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
+    try:
+        if pid_path.read_text().strip() != str(os.getpid()):
+            return
+        pid_path.unlink()
+        log(f"[DISPATCH] Released PID for {slug}")
+    except FileNotFoundError:
+        pass
+
+
 def _repo_stem_prefix(owner: str, repo: str, provider: str) -> str:
     """The underscore-joined prefix shared by a repo's PID-file stems and
     worktree directories.
@@ -353,11 +366,14 @@ def _dispatch_task(
     cfg: dict,
     queue: dict,
     now_iso: str,
-) -> None:
+    persist_callback=None,
+) -> bool:
     """Run a Claude action, emit effects, and apply them.
 
-    Creates PID file, sets running status, runs handler, emits effects,
-    applies them, writes done/result files, cleans up.
+    Creates an exclusive PID file, sets running status, runs the handler,
+    emits effects, applies them, writes done/result files, and cleans up.
+    Returns ``False`` when another live dispatch already owns the lock.
+    ``persist_callback`` can save the dispatch entry before the PID is removed.
     """
     slug = pt.slug
     world = pt.world
@@ -368,12 +384,29 @@ def _dispatch_task(
 
     RUNNING_DIR.mkdir(parents=True, exist_ok=True)
     pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
+    if _is_task_running(slug) or _is_repo_locked(owner, repo, provider):
+        log(f"[DISPATCH] {slug} skipped — dispatch lock is already held")
+        return False
     try:
-        pid_path.write_text(str(os.getpid()))
-        log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
+        # O_EXCL via Path.open('x') prevents two pollers from both believing
+        # they acquired the lock and overwriting each other's PID.
+        with pid_path.open("x", encoding="utf-8") as pid_file:
+            pid_file.write(str(os.getpid()))
+    except FileExistsError:
+        if _is_task_running(slug):
+            log(f"[DISPATCH] {slug} already running, skipping")
+            return False
+        # A stale/corrupt PID was removed by _is_task_running; retry once.
+        try:
+            with pid_path.open("x", encoding="utf-8") as pid_file:
+                pid_file.write(str(os.getpid()))
+        except OSError as e:
+            log(f"[ERROR] Failed to create PID file: {e}")
+            return False
     except OSError as e:
         log(f"[ERROR] Failed to create PID file: {e}")
-        return
+        return False
+    log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
 
     issue_handler = None
     # Per-task attachment temp dir (issue #290): ingested at task setup below
@@ -381,6 +414,7 @@ def _dispatch_task(
     # (success, failure, cancel, exception) — attachments are never carried
     # between dispatches.
     attachment_set = None
+    dispatch_failed = False
     try:
         issue_handler = init_issue_logger(LOGS_DIR, slug)
 
@@ -470,15 +504,30 @@ def _dispatch_task(
             _finalize_handler(slug, result, action, world, task_entry, tracker,
                               repo_cfg, issue_num, provider, cfg, progress)
 
+    except Exception:
+        dispatch_failed = True
+        raise
     finally:
         if attachment_set is not None:
             attachment_set.remove()
         remove_issue_logger(issue_handler)
-        try:
-            pid_path.unlink()
-            log(f"[DISPATCH] Unlocked repo {owner}/{repo}")
-        except FileNotFoundError:
-            pass
+        persist_saved = True
+        if persist_callback is not None:
+            try:
+                # Save the terminal/error transition while this process still
+                # owns the PID, so a new poller cannot load a stale snapshot.
+                persist_callback(queue[slug])
+            except Exception as e:
+                # Fail closed: leave the PID in place if the entry could not
+                # be persisted.  Orphan recovery can clean it after exit.
+                persist_saved = False
+                dbg.error("dispatch: failed to persist %s before unlock: %s", slug, e, exc_info=True)
+                log(f"[ERROR] {slug}: could not persist dispatch entry before unlock")
+        if persist_saved and (not dispatch_failed or persist_callback is None):
+            # With a poll callback, an exception leaves the PID in place for
+            # the outer error transition to persist before releasing it.
+            _release_dispatch_pid(slug)
+    return True
 
 
 def _finalize_handler(
@@ -643,14 +692,18 @@ def _post_pending_welcomes(
     bot_name: str,
     silent_reporting: bool,
     active_slugs: set | None = None,
+    skip_slugs: set | None = None,
 ) -> None:
     """Post welcome comments to newly discovered issues that don't have one yet.
 
     *active_slugs* — set of slugs currently open in the API.  When provided,
     stale queue entries (issues closed on the platform between runs) are
-    skipped so we don't post welcome comments to closed issues.
+    skipped so we don't post welcome comments to closed issues.  *skip_slugs*
+    contains active dispatches deferred for this cycle.
     """
     for slug, task in list(queue.items()):
+        if skip_slugs and slug in skip_slugs:
+            continue
         if task.get("suppress_welcome", False):
             continue
         # Skip stale entries not currently open in the API
@@ -885,9 +938,24 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # accumulated on `queue` and persisted once at the end via save_queue(),
     # which re-takes the lock to merge the patch over any concurrent changes.
     queue = load_queue()
+    queue_baseline = deepcopy(queue)
 
     if run_actions and cfg.get("WORKTREE_DIR"):
         _recover_orphaned_worktrees(cfg, queue, repos_cfg)
+
+    # Once a slug is observed with a live dispatch, defer it for the entire
+    # cycle.  In particular, do not reconsider it after that dispatch finishes
+    # and use this cycle's stale API/queue snapshot to reconcile it.
+    deferred_slugs = {slug for slug in queue if _is_task_running(slug)}
+
+    def defer_if_running(slug: str) -> bool:
+        if slug in deferred_slugs:
+            return True
+        if _is_task_running(slug):
+            deferred_slugs.add(slug)
+            log(f"[DISPATCH] {slug} has an active dispatch; deferring for this cycle")
+            return True
+        return False
 
     for repo_path in repo_keys:
         owner, _, repo = repo_path.partition("/")
@@ -982,6 +1050,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 continue
             slug = make_slug(provider, (owner, repo), issue_number)
             active_slugs.add(slug)
+            if defer_if_running(slug):
+                continue
             _ensure_queue_entry(
                 queue, slug, api, owner, repo, issue_number,
                 now_iso, base_branch, provider, silent_reporting,
@@ -993,8 +1063,12 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
         # The queue is mutated in-place; _build_poll_task reads the
         # updated suppress_welcome flag for each issue.
         if run_actions:
+            # Catch a dispatch that appeared after Phase 0a, before any
+            # welcome comment can be written for an active slug.
+            for slug in list(queue):
+                defer_if_running(slug)
             _post_pending_welcomes(queue, repos_cfg, cfg, bot_name, silent_reporting,
-                                   active_slugs=active_slugs)
+                                   active_slugs=active_slugs, skip_slugs=deferred_slugs)
 
         # --- Phase 1: Process open issues ---
         for issue_number, api in api_states.items():
@@ -1004,6 +1078,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 continue  # handled by gh_closed detection below
 
             slug = make_slug(provider, (owner, repo), issue_number)
+            if defer_if_running(slug):
+                continue
 
             # Ensure queue entry is up-to-date (title/body/last_synced)
             _ensure_queue_entry(
@@ -1035,8 +1111,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 log(f"[DISPATCH] MAX_CONCURRENT ({max_concurrent}) reached, stopping dispatch")
                 break
 
-            if _is_task_running(slug):
-                log(f"[DISPATCH] {slug} already running, skipping")
+            if defer_if_running(slug):
                 continue
 
             if slug in dispatched_this_cycle:
@@ -1052,8 +1127,23 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
             tasks_processed += 1
             dispatched_this_cycle.add(slug)
 
+            def persist_dispatch_entry(entry, slug=slug):
+                # Keep this entry durable before _dispatch_task drops its PID.
+                save_queue({slug: entry})
+
             try:
-                _dispatch_task(pt, action, tracker, repo_cfg, provider, cfg, queue, now_iso)
+                dispatch_result = _dispatch_task(
+                    pt, action, tracker, repo_cfg, provider, cfg, queue, now_iso,
+                    persist_callback=persist_dispatch_entry,
+                )
+                if dispatch_result is False:
+                    # The lock may have appeared after the earlier gate check.
+                    # Defer this slug too, so later reconciliation cannot use
+                    # the stale snapshot for a worker owned by someone else.
+                    deferred_slugs.add(slug)
+                    tasks_processed -= 1
+                    dispatched_this_cycle.discard(slug)
+                    continue
             except Exception as e:  # Dispatch state-machine boundary; ANY failure must become a handled error.
                 dbg.error("poll: dispatch failed for %s: %s", slug, e, exc_info=True)
                 log(f"[ERROR] {slug}: dispatch failed: {e}")
@@ -1069,6 +1159,10 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                     repo=pt.task_state.repo,
                     provider=provider,
                 )
+                # Error transitions are durable too; do not leave a window in
+                # which a fresh poller can read the pre-error running state.
+                save_queue({slug: queue[slug]})
+                _release_dispatch_pid(slug)
 
         # --- Observability: per-repo comment-fetch summary ---
         fetched_count = sum(
@@ -1090,6 +1184,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
         # on the first poll after a queue wipe.
         for issue_number, api in api_states.items():
             slug = make_slug(provider, (owner, repo), issue_number)
+            if defer_if_running(slug):
+                continue
             if slug not in queue:
                 continue
             task_entry = queue[slug]
@@ -1102,6 +1198,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
 
         # --- Phase 2: gh_closed detection ---
         for slug in list(queue.keys()):
+            if defer_if_running(slug):
+                continue
             task_entry = queue[slug]
             if task_entry["owner"] != owner or task_entry["repo"] != repo:
                 continue
@@ -1160,6 +1258,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                                 _kind_from_command(last_cmd)
                             )
                             task_entry["autoswe_status"] = closed_status
+                            if defer_if_running(slug):
+                                continue
                             try:
                                 tracker.set_status(task_entry["issue_number"], f"autoswe:{closed_status}")
                             except RuntimeError as e:
@@ -1248,6 +1348,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
         # avoids a write that would bump the provider's updated timestamp,
         # which would defeat the comment-fetch skip optimization.
         for slug in list(queue.keys()):
+            if defer_if_running(slug):
+                continue
             task_entry = queue[slug]
             if task_entry["owner"] != owner or task_entry["repo"] != repo:
                 continue
@@ -1257,6 +1359,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
             if qs in _MIRROR_STATUSES:
                 api_state = api_states.get(task_entry["issue_number"])
                 if api_state is not None and api_state.issue.status != qs:
+                    if defer_if_running(slug):
+                        continue
                     try:
                         tracker.set_status(
                             task_entry["issue_number"], f"autoswe:{qs}"
@@ -1281,7 +1385,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                     te = queue[slug]
                     if te["owner"] != owner or te["repo"] != repo:
                         continue
-                    if _is_task_running(slug):
+                    if slug in deferred_slugs or _is_task_running(slug):
                         in_flight.add(te["issue_number"])
                 purged = purge_gone_branches(
                     owner, repo, cfg, provider=provider,
@@ -1302,7 +1406,14 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # Re-takes the exclusive lock and merges the patch over the on-disk state
     # (issue #173 F-12): the lock was released before dispatch so agent runs
     # never held it, so this is the single write point.
-    save_queue(queue)
+    protected_slugs = deferred_slugs | {
+        slug for slug in queue if _is_task_running(slug)
+    }
+    save_queue(
+        queue,
+        baseline=queue_baseline,
+        protected_slugs=protected_slugs,
+    )
 
     return tasks_processed
 

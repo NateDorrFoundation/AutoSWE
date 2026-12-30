@@ -569,6 +569,41 @@ class TestQueuePruneEdgeCases:
         with LockedQueue() as lq:
             assert "gh:o_r_1" in lq.queue  # Must survive prune
 
+    def test_cycle_baseline_preserves_deletions_and_concurrent_fields(
+        self, isolated_autoswe_dir,
+    ):
+        slug = "gh:owner_repo_1"
+        with LockedQueue() as lq:
+            lq.queue[slug] = {
+                "id": slug,
+                "autoswe_status": "planned",
+                "title": "original",
+                "obsolete": "remove-me",
+                "last_synced": "old",
+                "bot_comment_ids": [1],
+            }
+
+        baseline = load_queue()
+        patch = {slug: dict(baseline[slug])}
+        patch[slug].pop("obsolete")
+        patch[slug]["last_synced"] = "new"
+
+        with LockedQueue() as lq:
+            lq.queue[slug].update({
+                "autoswe_status": "fixed",
+                "title": "concurrent title",
+                "bot_comment_ids": [1, 2],
+            })
+
+        save_queue(patch, baseline=baseline)
+        saved = load_queue()[slug]
+
+        assert "obsolete" not in saved
+        assert saved["autoswe_status"] == "fixed"
+        assert saved["title"] == "concurrent title"
+        assert saved["last_synced"] == "new"
+        assert saved["bot_comment_ids"] == [1, 2]
+
     def test_prune_keeps_pending_tasks(self, isolated_autoswe_dir, capsys):
         """Pending tasks should never be pruned."""
         from datetime import datetime, timedelta, timezone

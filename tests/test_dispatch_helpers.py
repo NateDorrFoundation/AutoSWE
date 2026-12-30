@@ -171,6 +171,82 @@ def test_is_task_running_gh_slug_sanitized(running_dir, monkeypatch):
     assert _is_task_running("gh:owner_repo_42") is True
 
 
+def test_dispatch_refuses_to_overwrite_live_pid(running_dir):
+    """A dispatch that cannot acquire the PID lock must not run or replace it."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.orch.types import Action
+
+    slug = "gh:owner_repo_1"
+    pt, entry = _make_poll_task(slug, "fixing")
+    pid_path = running_dir / "gh_owner_repo_1.pid"
+    pid_path.write_text(str(os.getpid()))
+
+    result = loop_mod._dispatch_task(
+        pt, Action(kind="fix", slug=slug), object(), {"provider": "github"},
+        "github", {}, {slug: entry}, "2026-01-01T00:00:00Z",
+    )
+
+    assert result is False
+    assert pid_path.read_text() == str(os.getpid())
+
+
+def test_dispatch_success_persists_before_owned_pid_cleanup(running_dir, monkeypatch):
+    """A successful callback-backed dispatch saves before releasing its PID."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.orch.types import Action
+
+    _patch_dispatch_internals(monkeypatch)
+    slug = "gh:owner_repo_1"
+    pt, entry = _make_poll_task(slug, "fixing")
+    pid_path = running_dir / "gh_owner_repo_1.pid"
+    observed = []
+
+    def persist(entry):
+        observed.append((entry["autoswe_status"], pid_path.exists()))
+
+    result = loop_mod._dispatch_task(
+        pt, Action(kind="fix", slug=slug), _CapturingTracker(),
+        {"provider": "github"}, "github", {}, {slug: entry},
+        "2026-01-01T00:00:00Z", persist_callback=persist,
+    )
+
+    assert result is True
+    assert observed == [("fixing", True)]
+    assert not pid_path.exists()
+
+
+def test_dispatch_error_keeps_pid_until_persistence(running_dir, monkeypatch):
+    """A callback-backed dispatch retains its PID through the error transition."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.orch.types import Action
+
+    _patch_dispatch_internals(monkeypatch)
+
+    def fail_run(*args, **kwargs):
+        raise RuntimeError("simulated dispatch failure")
+
+    monkeypatch.setattr(loop_mod, "run", fail_run)
+    slug = "gh:owner_repo_1"
+    pt, entry = _make_poll_task(slug, "fixing")
+    pid_path = running_dir / "gh_owner_repo_1.pid"
+    observed = []
+
+    def persist(entry):
+        observed.append((entry["autoswe_status"], pid_path.exists()))
+
+    with pytest.raises(RuntimeError, match="simulated dispatch failure"):
+        loop_mod._dispatch_task(
+            pt, Action(kind="fix", slug=slug), _CapturingTracker(),
+            {"provider": "github"}, "github", {}, {slug: entry},
+            "2026-01-01T00:00:00Z", persist_callback=persist,
+        )
+
+    assert observed == [("fixing", True)]
+    assert pid_path.exists()
+    loop_mod._release_dispatch_pid(slug)
+    assert not pid_path.exists()
+
+
 # ---------------------------------------------------------------------------
 # _format_metrics helper (moved to emit.py)
 # ---------------------------------------------------------------------------
