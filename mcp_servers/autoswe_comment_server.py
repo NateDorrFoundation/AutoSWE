@@ -215,10 +215,8 @@ _TOOLS: dict[str, tuple[Callable[..., Awaitable[list[TextContent]]], str]] = {
 # So on 1.x we register one dispatching tools/call handler (routed via _TOOLS)
 # plus a hand-rolled tools/list, instead of three colliding decorators.
 if _MCP_V2:
-    for _name in _TOOLS:
-        @_tool()
-        async def _v2_tool(name=_name, *, body: str) -> list[TextContent]:
-            return await _TOOLS[name][0](body)
+    for _handler, _ in _TOOLS.values():
+        _tool()(_handler)
 else:
     @server.list_tools()
     async def _list_tools() -> list:

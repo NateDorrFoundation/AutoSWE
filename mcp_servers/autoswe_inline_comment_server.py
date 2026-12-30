@@ -105,8 +105,17 @@ def _post_inline_comment(file: str, line: int, body: str) -> str:
 
 # ---- MCP Server ----
 
+_INLINE_COMMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "file": {"type": "string"},
+        "line": {"type": "integer"},
+        "body": {"type": "string"},
+    },
+    "required": ["file", "line", "body"],
+}
 
-@_tool()
+
 async def post_inline_comment(*, file: str, line: int, body: str) -> list[TextContent]:
     """Post an inline review comment on a specific file and line of the PR.
 
@@ -123,6 +132,42 @@ async def post_inline_comment(*, file: str, line: int, body: str) -> list[TextCo
         return [TextContent(type="text", text=f"Inline comment posted at {file}:{line} — {url}")]
     except Exception as e:
         return [TextContent(type="text", text=f"Error posting inline comment: {e}")]
+
+
+# ---- Registration ----
+#
+# Mirror autoswe_comment_server.py: mcp 2.x auto-registers both tools/list and
+# tools/call from @server.tool(), while mcp 1.x's low-level Server requires
+# explicit @server.list_tools() and @server.call_tool() handlers.
+if _MCP_V2:
+    _tool()(post_inline_comment)
+else:
+    @server.list_tools()
+    async def _list_tools() -> list:
+        from mcp.types import Tool
+
+        return [
+            Tool(
+                name="post_inline_comment",
+                description=(
+                    "Post an inline review comment on a specific file and line of the PR."
+                ),
+                inputSchema=_INLINE_COMMENT_SCHEMA,
+            )
+        ]
+
+    @server.call_tool()
+    async def _dispatch_call_tool(name: str, arguments: dict) -> list[TextContent]:
+        if name != "post_inline_comment":
+            return [TextContent(type="text", text=f"Unknown tool: {name}")]
+        line = arguments.get("line")
+        if isinstance(line, bool) or not isinstance(line, int):
+            return [TextContent(type="text", text="Error: 'line' must be an integer")]
+        return await post_inline_comment(
+            file=str(arguments.get("file", "")),
+            line=line,
+            body=str(arguments.get("body", "")),
+        )
 
 
 # ---- Entry point ----

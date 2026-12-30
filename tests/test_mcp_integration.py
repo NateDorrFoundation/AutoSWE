@@ -657,3 +657,213 @@ def test_normalize_plan_comment():
     assert out == "## Plan\n\nBody"
     # Header-only body collapses to the bare header, never the empty string
     assert normalize_plan_comment("## Plan") == "## Plan"
+
+
+# ---------------------------------------------------------------------------
+# MCP SDK v1.x / v2.x registration tests (item 1.1)
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _reload_with_fake_mcp_v2(module_name: str, env: dict):
+    """Reload an MCP server module with a fake mcp.server.MCPServer injected."""
+    import importlib
+    import os
+    import types
+
+    registered: dict[str, object] = {}
+
+    class FakeMCPServer:
+        def __init__(self, name: str):
+            self.name = name
+            self.tools = registered
+
+        def tool(self):
+            def decorator(fn):
+                self.tools[fn.__name__] = fn
+                return fn
+            return decorator
+
+    import mcp.server as real_mcp_server
+
+    fake_mcp_server = types.ModuleType("mcp.server")
+    fake_mcp_server.__dict__.update(real_mcp_server.__dict__)
+    fake_mcp_server.MCPServer = FakeMCPServer
+
+    prev_mcp_server = sys.modules.get("mcp.server")
+    prev_mod = sys.modules.pop(module_name, None)
+    pkg_name, _, attr_name = module_name.rpartition(".")
+    parent_pkg = sys.modules.get(pkg_name) if pkg_name else None
+    try:
+        sys.modules["mcp.server"] = fake_mcp_server
+        with patch.dict(os.environ, env):
+            mod = importlib.import_module(module_name)
+            yield mod, registered
+    finally:
+        if prev_mcp_server is not None:
+            sys.modules["mcp.server"] = prev_mcp_server
+        else:
+            sys.modules.pop("mcp.server", None)
+        sys.modules.pop(module_name, None)
+        if prev_mod is not None:
+            sys.modules[module_name] = prev_mod
+            if parent_pkg is not None:
+                setattr(parent_pkg, attr_name, prev_mod)
+        elif parent_pkg is not None and hasattr(parent_pkg, attr_name):
+            delattr(parent_pkg, attr_name)
+
+
+def test_comment_server_v2_registers_distinct_tools():
+    """On MCP v2, autoswe_comment_server registers real handlers with (*, body: str)."""
+    import asyncio
+    import inspect
+
+    env = {
+        "AUTOSWE_PROVIDER": "github",
+        "AUTOSWE_OWNER": "o",
+        "AUTOSWE_REPO": "r",
+        "AUTOSWE_ISSUE_NUMBER": "1",
+        "AUTOSWE_TOKEN": "tok",
+        "AUTOSWE_COMMENT_ID": "123",
+        "AUTOSWE_SUPPRESS_POSTING": "1",
+    }
+    with _reload_with_fake_mcp_v2("mcp_servers.autoswe_comment_server", env) as (srv, registered):
+        assert srv._MCP_V2 is True
+        assert set(registered.keys()) == {"update_progress", "post_plan", "post_question"}
+        assert "_v2_tool" not in registered
+        for tool_name, fn in registered.items():
+            sig = inspect.signature(fn)
+            assert "name" not in sig.parameters, f"{tool_name} should not have a bogus 'name' param"
+            assert list(sig.parameters.keys()) == ["body"]
+            assert sig.parameters["body"].kind is inspect.Parameter.KEYWORD_ONLY
+            result = asyncio.run(fn(body=f"test {tool_name}"))
+            assert result and any("suppressed" in c.text for c in result)
+
+
+def test_comment_server_v1_lists_and_dispatches_tools():
+    """On MCP 1.x, autoswe_comment_server registers list_tools and call_tool handlers."""
+    import asyncio
+    import importlib
+    import os
+
+    from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest
+
+    env = {
+        "AUTOSWE_PROVIDER": "github",
+        "AUTOSWE_OWNER": "o",
+        "AUTOSWE_REPO": "r",
+        "AUTOSWE_ISSUE_NUMBER": "1",
+        "AUTOSWE_TOKEN": "tok",
+        "AUTOSWE_COMMENT_ID": "123",
+        "AUTOSWE_SUPPRESS_POSTING": "1",
+    }
+    with patch.dict(os.environ, env):
+        import mcp_servers.autoswe_comment_server as srv
+        importlib.reload(srv)
+
+    assert srv._MCP_V2 is False
+    assert ListToolsRequest in srv.server.request_handlers
+    assert CallToolRequest in srv.server.request_handlers
+
+    list_res = asyncio.run(srv.server.request_handlers[ListToolsRequest](ListToolsRequest()))
+    tool_names = [t.name for t in list_res.root.tools]
+    assert tool_names == ["update_progress", "post_plan", "post_question"]
+
+    for name in tool_names:
+        req = CallToolRequest(params=CallToolRequestParams(name=name, arguments={"body": "hi"}))
+        call_res = asyncio.run(srv.server.request_handlers[CallToolRequest](req))
+        assert any("suppressed" in c.text for c in call_res.root.content)
+
+    bad_req = CallToolRequest(params=CallToolRequestParams(name="nonexistent", arguments={"body": "hi"}))
+    bad_res = asyncio.run(srv.server.request_handlers[CallToolRequest](bad_req))
+    assert any("Unknown tool: nonexistent" in c.text for c in bad_res.root.content)
+
+
+def test_inline_comment_server_v2_registers_tool():
+    """On MCP v2, autoswe_inline_comment_server registers post_inline_comment cleanly."""
+    import inspect
+
+    env = {
+        "AUTOSWE_PROVIDER": "github",
+        "AUTOSWE_OWNER": "o",
+        "AUTOSWE_REPO": "r",
+        "AUTOSWE_PR_NUMBER": "5",
+        "AUTOSWE_TOKEN": "tok",
+        "AUTOSWE_COMMIT_SHA": "abc123",
+    }
+    with _reload_with_fake_mcp_v2("mcp_servers.autoswe_inline_comment_server", env) as (srv, registered):
+        assert srv._MCP_V2 is True
+        assert list(registered.keys()) == ["post_inline_comment"]
+        assert "_v2_tool" not in registered
+        sig = inspect.signature(registered["post_inline_comment"])
+        assert list(sig.parameters.keys()) == ["file", "line", "body"]
+        assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in sig.parameters.values())
+
+
+def test_inline_comment_server_v1_lists_and_dispatches_tool():
+    """On MCP 1.x, autoswe_inline_comment_server registers list_tools and call_tool handlers."""
+    import asyncio
+    import importlib
+    import os
+
+    from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest
+
+    env = {
+        "AUTOSWE_PROVIDER": "github",
+        "AUTOSWE_OWNER": "o",
+        "AUTOSWE_REPO": "r",
+        "AUTOSWE_PR_NUMBER": "5",
+        "AUTOSWE_TOKEN": "tok",
+        "AUTOSWE_COMMIT_SHA": "abc123",
+    }
+    with patch.dict(os.environ, env):
+        import mcp_servers.autoswe_inline_comment_server as srv
+        importlib.reload(srv)
+
+    assert srv._MCP_V2 is False
+    assert ListToolsRequest in srv.server.request_handlers
+    assert CallToolRequest in srv.server.request_handlers
+
+    list_res = asyncio.run(srv.server.request_handlers[ListToolsRequest](ListToolsRequest()))
+    assert len(list_res.root.tools) == 1
+    tool = list_res.root.tools[0]
+    assert tool.name == "post_inline_comment"
+    assert tool.inputSchema == {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string"},
+            "line": {"type": "integer"},
+            "body": {"type": "string"},
+        },
+        "required": ["file", "line", "body"],
+    }
+
+    with patch.object(srv, "_post_inline_comment", return_value="https://example.com/c/1") as mock_post:
+        ok_req = CallToolRequest(
+            params=CallToolRequestParams(
+                name="post_inline_comment",
+                arguments={"file": "src/foo.py", "line": 42, "body": "nice catch"},
+            )
+        )
+        ok_res = asyncio.run(srv.server.request_handlers[CallToolRequest](ok_req))
+        mock_post.assert_called_once_with("src/foo.py", 42, "nice catch")
+        assert any("src/foo.py:42" in c.text for c in ok_res.root.content)
+
+    bad_name_req = CallToolRequest(
+        params=CallToolRequestParams(name="unknown_tool", arguments={})
+    )
+    bad_name_res = asyncio.run(srv.server.request_handlers[CallToolRequest](bad_name_req))
+    assert any("Unknown tool: unknown_tool" in c.text for c in bad_name_res.root.content)
+
+    for bad_args in ({"file": "a.py", "body": "x"}, {"file": "a.py", "line": "not-an-int", "body": "x"}, {"file": "a.py", "line": True, "body": "x"}):
+        bad_line_req = CallToolRequest(
+            params=CallToolRequestParams(name="post_inline_comment", arguments=bad_args)
+        )
+        bad_line_res = asyncio.run(srv.server.request_handlers[CallToolRequest](bad_line_req))
+        # MCP 1.x validates against inputSchema before calling our handler.
+        assert bad_line_res.root.isError
+
+    # Also verify our handler's defensive guard directly (bypassing schema validation).
+    for bad_args in ({"file": "a.py", "body": "x"}, {"file": "a.py", "line": "not-an-int", "body": "x"}, {"file": "a.py", "line": True, "body": "x"}):
+        direct_res = asyncio.run(srv._dispatch_call_tool("post_inline_comment", bad_args))
+        assert any("line" in c.text.lower() and "integer" in c.text.lower() for c in direct_res)
