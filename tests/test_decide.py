@@ -492,3 +492,41 @@ def test_decide_bare_sync_has_no_requested_branch(status):
     action = decide(world)
     assert action.kind == "sync_branch", (status, action)
     assert action.requested_branch is None
+
+
+# ---------------------------------------------------------------------------
+# /skip and /abort on pending and waiting tasks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cmd,expected_kind", [("/skip", "skip"), ("/abort", "abort")])
+def test_decide_pending_skip_and_abort(cmd, expected_kind):
+    """/skip and /abort on a pending task return skip/abort, not fix."""
+    world = _review_world(
+        "pending",
+        [
+            {"body": cmd, "created_at": "t1", "id": 11, "author_login": "owner"},
+        ],
+    )
+    action = decide(world)
+    assert action.kind == expected_kind
+    assert action.triggering_comment_id == 11
+
+
+@pytest.mark.parametrize("cmd,expected_kind", [("/skip", "skip"), ("/abort", "abort")])
+def test_decide_waiting_skip_and_abort_reply(cmd, expected_kind):
+    """/skip and /abort replies on a waiting task return skip/abort without resuming or bumping attempts."""
+    world = _review_world(
+        "waiting",
+        [
+            {"body": "Need clarification?\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+            {"body": cmd, "created_at": "t2", "id": 11, "author_login": "owner"},
+        ],
+    )
+    initial_attempts = world.task.attempt_count
+    action = decide(world)
+    assert action.kind == expected_kind
+    assert action.user_reply_text is None
+    assert action.triggering_comment_id == 11
+    assert action.attempt_count == 0
+    assert world.task.attempt_count == initial_attempts

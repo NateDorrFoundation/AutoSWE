@@ -306,7 +306,13 @@ def _handle_reply(
 
     cmd_result = parse_slash_command(reply.body, bot_name=bot_name)
 
-    if dispatch_slash and cmd_result and cmd_result[0] not in ("/skip",):
+    if dispatch_slash and cmd_result:
+        if cmd_result[0] in ("/skip", "/abort"):
+            return Action(
+                kind=_kind_from_command(cmd_result[0]),
+                slug=task.slug,
+                triggering_comment_id=reply.id,
+            )
         reply_branch = cmd_result[2] if len(cmd_result) > 2 else None
         plan_branch = _effective_plan_branch(task, reply_branch, cmd_result[0])
         if cmd_result[0] == "/retry":
@@ -983,6 +989,12 @@ def decide(world: World) -> Action:
 
     # Pending state — dispatch will handle it
     if status == "pending":
+        if slash_cmd in ("/skip", "/abort"):
+            return Action(
+                kind=_kind_from_command(slash_cmd),
+                slug=task.slug,
+                triggering_comment_id=cmd_id,
+            )
         return Action(
             kind=_kind_from_command(slash_cmd),
             slug=task.slug,

@@ -307,6 +307,12 @@ def test_catchup_kind_and_statuses_are_registered():
     assert "autoswe:caught_up" in AUTOSWE_LABELS
 
 
+def test_kind_from_command_skip_and_abort():
+    """/skip and /abort must map to their own action kinds, not fall back to 'fix'."""
+    assert _kind_from_command("/skip") == "skip"
+    assert _kind_from_command("/abort") == "abort"
+
+
 def test_review_ready_empty_body_without_verdict_fails_closed():
     """REVIEW_READY with empty body and no structured verdict must map to failed."""
     from autoswe.tracking.labels import _map_done_to_status

@@ -102,6 +102,8 @@ _CMD_TO_KIND = {
     "/catchup": "catchup",
     "/retry": "retry",
     "/review": "review",
+    "/skip": "skip",
+    "/abort": "abort",
 }
 
 
