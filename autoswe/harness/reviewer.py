@@ -126,7 +126,10 @@ def run_review(
     # its remote-tracking ref normally matches HEAD, so the diff can be empty
     # and cannot show changes relative to the configured base (#354).  Genuine
     # pinned branches such as docs remain the review base (#188).
-    diff_base = resolve_review_diff_base(task, repo_cfg)
+    try:
+        diff_base = resolve_review_diff_base(task, repo_cfg)
+    except ValueError as e:
+        return HandlerResult(f"FAILED: {e}")
     token = task["_token"]
     provider = repo_cfg.get("provider", "github")
 

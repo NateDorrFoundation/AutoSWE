@@ -414,6 +414,102 @@ def test_run_sync_branch():
     assert "Already up to date" in result.done_content
 
 
+def test_run_sync_bare_self_plan_branch_uses_base(tmp_path):
+    """A stored self-branch falls back only for this bare sync operation."""
+    world = _make_world(plan_branch="autoswe/issue-42", base_branch="master")
+    action = Action(kind="sync_branch", slug=world.task.slug)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path", return_value=wt),
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+    ):
+        mock_sync.return_value = {
+            "synced": True,
+            "branch": "autoswe/issue-42",
+            "commit_sha": "abc123",
+            "changed": False,
+            "ahead": 0,
+        }
+        result = run(action, world)
+
+    assert result is not None
+    assert mock_sync.call_args.args[4] == "master"
+    assert "origin/master" in result.done_content
+    assert world.task.plan_branch == "autoswe/issue-42"
+
+
+def test_run_sync_explicit_self_branch_fails_before_git(tmp_path):
+    """An explicit self-target is refused even when docs is pinned."""
+    world = _make_world(plan_branch="docs", base_branch="master")
+    action = Action(
+        kind="sync_branch", slug=world.task.slug, plan_branch="docs",
+        requested_branch="autoswe/issue-42",
+    )
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path") as mock_path,
+        patch("autoswe.orch.run.worktree_mod.create_worktree") as mock_create,
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+        patch("autoswe.orch.run.coder.resolve_sync_conflicts") as mock_resolve,
+    ):
+        result = run(action, world)
+
+    assert result is not None
+    assert result.done_content.startswith("FAILED:")
+    assert "refusing to sync autoswe/issue-42 into itself" in result.done_content
+    mock_path.assert_not_called()
+    mock_create.assert_not_called()
+    mock_sync.assert_not_called()
+    mock_resolve.assert_not_called()
+
+
+def test_run_sync_self_valued_base_fails_before_git(tmp_path):
+    """Fallback cannot recurse when base_branch is also the work branch."""
+    world = _make_world(plan_branch=None, base_branch="autoswe/issue-42")
+    action = Action(kind="sync_branch", slug=world.task.slug)
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path") as mock_path,
+        patch("autoswe.orch.run.worktree_mod.create_worktree") as mock_create,
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+    ):
+        result = run(action, world)
+
+    assert result is not None
+    assert result.done_content.startswith("FAILED:")
+    mock_path.assert_not_called()
+    mock_create.assert_not_called()
+    mock_sync.assert_not_called()
+
+
+def test_run_sync_fallback_conflict_resolver_uses_base(tmp_path):
+    """Conflict prompts use the same fallback base as the sync itself."""
+    world = _make_world(plan_branch="autoswe/issue-42", base_branch="master")
+    action = Action(kind="sync_branch", slug=world.task.slug)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path", return_value=wt),
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+        patch("autoswe.orch.run.coder.resolve_sync_conflicts") as mock_resolve,
+    ):
+        mock_sync.return_value = {
+            "synced": False, "conflict": True, "branch": "autoswe/issue-42",
+            "conflict_files": ["src/main.py"],
+        }
+        mock_resolve.return_value = HandlerResult("DONE_SUMMARY\tresolved\tabc123")
+        result = run(action, world)
+
+    assert result is not None
+    assert mock_sync.call_args.args[4] == "master"
+    assert mock_resolve.call_args.kwargs["sync_base"] == "master"
+
+
 # ------ Retry action ------
 
 
@@ -1335,6 +1431,7 @@ def test_run_review_with_sync_resolves_merge_conflict():
     assert hr.done_content.startswith("REVIEW_READY")
     mock_resolve.assert_called_once()
     assert "a.py" in mock_resolve.call_args[0][1]
+    assert mock_resolve.call_args.kwargs["sync_base"] == "main"
     mock_review.assert_called_once()
 
 
@@ -1491,6 +1588,26 @@ def test_run_review_with_sync_ignores_self_plan_branch():
     create_args = mock_create.call_args[0]
     assert create_args[3] == "master"
     assert mock_sync.call_args[0][4] == "master"
+
+
+def test_run_review_with_sync_rejects_self_valued_base():
+    """Invalid review bases stop before pre-review sync or worktree creation."""
+    task = _make_review_task(base_branch="autoswe/issue-42")
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path") as mock_path,
+        patch("autoswe.orch.run.worktree_mod.create_worktree") as mock_create,
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+        patch("autoswe.harness.reviewer.run_review") as mock_review,
+    ):
+        hr = _run_review_with_sync(task, None, {"provider": "github"}, {}, None)
+
+    assert hr.done_content.startswith("FAILED:")
+    assert "work branch" in hr.done_content
+    mock_path.assert_not_called()
+    mock_create.assert_not_called()
+    mock_sync.assert_not_called()
+    mock_review.assert_not_called()
 
 
 def test_run_review_with_sync_falls_back_to_base_branch():

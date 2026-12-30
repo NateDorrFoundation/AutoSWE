@@ -385,6 +385,11 @@ class Action:
     # --from/--into) or "busy" (downstream busy; see busy_issue).
     refusal_detail: str | None = None
     busy_issue: int | None = None
+    # Raw, sanitized --branch token for an explicit /sync request. This is
+    # transient dispatch metadata (not a queue field): None means bare /sync,
+    # while a value lets run() distinguish an explicit self-target from stored
+    # branch state that needs an operation-local fallback.
+    requested_branch: str | None = None
 
 
 @dataclass(frozen=True)

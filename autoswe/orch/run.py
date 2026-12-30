@@ -186,7 +186,10 @@ def run(
         return DispatchResult(done_content=done)
 
     if kind == "sync_branch":
-        dr = _run_sync(task, rc, cfg, progress_callback)
+        dr = _run_sync(
+            task, rc, cfg, progress_callback,
+            requested_branch=action.requested_branch,
+        )
         return dr
 
     if kind == "catchup":
@@ -273,6 +276,8 @@ def _run_sync(
     repo_cfg: dict,
     cfg: dict,
     progress_callback: Callable[[str], None] | None,
+    *,
+    requested_branch: str | None = None,
 ) -> DispatchResult:
     """Handle the sync_branch action — merge base into feature branch."""
     # Deferred import: avoids circular dependency (run <- comments <-> providers).
@@ -281,10 +286,30 @@ def _run_sync(
     owner, repo, issue_num = task["owner"], task["repo"], task["issue_number"]
     provider = repo_cfg.get("provider", "github")
     base_branch = task.get("base_branch", "main")
-    # Genuine pinned branches remain the upstream (issue #187). A pin equal to
-    # the generated work branch is not a fork base; use the configured base
-    # instead, matching review pre-sync (#354).
-    sync_base = resolve_review_diff_base(task, repo_cfg)
+    vcs = worktree_mod.get_vcs({
+        "owner": owner, "repo": repo, "token": "", "provider": provider,
+    })
+    work_branch = vcs.branch_name(issue_num)
+
+    # An explicit self-target is always refused, even when another branch is
+    # pinned.  Do this before worktree_path() or any other git operation.
+    if requested_branch == work_branch:
+        return DispatchResult(
+            done_content=f"FAILED: refusing to sync {work_branch} into itself",
+        )
+
+    # Preserve a genuine pinned branch (for example docs).  A stored
+    # plan_branch equal to the work branch is not a fork base; for a bare
+    # /sync, use the configured base for this operation only.  Do not rewrite
+    # the persisted plan_branch.
+    sync_base = task.get("plan_branch") or base_branch
+    if requested_branch is None and sync_base == work_branch:
+        sync_base = base_branch
+    if sync_base == work_branch:
+        return DispatchResult(
+            done_content=f"FAILED: cannot sync {work_branch} into itself",
+        )
+
     token = task["_token"]
     wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
     if not wt.exists():
@@ -296,8 +321,7 @@ def _run_sync(
         if progress_callback:
             progress_callback(
                 f"Merging `origin/{sync_base}` into "
-                f"`{worktree_mod.get_vcs({'owner': owner, 'repo': repo, 'token': '', 'provider': provider}).branch_name(issue_num)}`"
-                f"&hellip;{BOT_MARKER}"
+                f"`{work_branch}`&hellip;{BOT_MARKER}"
             )
         result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg)
         log(f"[SYNC] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} ahead={result.get('ahead', 0)}")
@@ -509,6 +533,7 @@ def _sync_before_dispatch(
             progress_callback(f"Pre-{phase} sync conflict in {len(files)} file(s) — invoking Claude to resolve...")
         hr = coder.resolve_sync_conflicts(
             task, files, repo_cfg=repo_cfg, cfg=cfg, progress_callback=progress_callback,
+            sync_base=sync_base,
         )
         if not (hr.done_content or "").startswith("DONE_SUMMARY"):
             return wt, hr
@@ -593,7 +618,10 @@ def _run_review_with_sync(
     progress_callback: Callable[[str], None] | None,
 ) -> HandlerResult:
     """Pre-dispatch sync before /review, then run the review handler."""
-    review_base = resolve_review_diff_base(task, repo_cfg)
+    try:
+        review_base = resolve_review_diff_base(task, repo_cfg)
+    except ValueError as e:
+        return HandlerResult(f"FAILED: {e}")
     wt, err = _sync_before_dispatch(
         task, repo_cfg, cfg, progress_callback,
         phase="review", branch_for_create=review_base, sync_base=review_base,

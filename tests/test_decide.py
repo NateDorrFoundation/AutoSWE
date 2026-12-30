@@ -441,3 +441,54 @@ def test_auto_rereview_suppressed_by_new_user_comment():
     )
     action = decide(world)
     assert action.kind != "review", "a newer user command must take priority over auto-rereview"
+
+
+# ---------------------------------------------------------------------------
+# Sync branch-selection metadata
+# ---------------------------------------------------------------------------
+
+
+def _sync_decide_world(status, command: str, plan_branch: str | None) -> World:
+    """Build a command world that exercises each sync dispatch route."""
+    world = _review_world(
+        status,
+        [
+            {
+                "body": "Completed with command `/fix`.\n<!-- autoswe-bot -->",
+                "created_at": "t1", "id": 10, "is_bot": True,
+                "author_login": "BOT",
+            },
+            {
+                "body": command, "created_at": "t2", "id": 11,
+                "author_login": "owner", "is_bot": False,
+            },
+        ],
+        last_dispatched_command="/fix",
+        last_dispatched_command_id=10,
+    )
+    return dataclasses.replace(
+        world,
+        task=dataclasses.replace(
+            world.task, plan_branch=plan_branch, base_branch="master",
+        ),
+    )
+
+
+@pytest.mark.parametrize("status", [None, "fixed", "planned", "waiting", "pending"])
+def test_decide_preserves_explicit_sync_branch(status):
+    """The raw token survives every route that can dispatch /sync."""
+    world = _sync_decide_world(
+        status, "/sync --branch autoswe/issue-42", "docs",
+    )
+    action = decide(world)
+    assert action.kind == "sync_branch", (status, action)
+    assert action.requested_branch == "autoswe/issue-42"
+
+
+@pytest.mark.parametrize("status", [None, "fixed", "planned", "waiting", "pending"])
+def test_decide_bare_sync_has_no_requested_branch(status):
+    """Stored branch state is not mistaken for an explicit --branch token."""
+    world = _sync_decide_world(status, "/sync", "autoswe/issue-42")
+    action = decide(world)
+    assert action.kind == "sync_branch", (status, action)
+    assert action.requested_branch is None

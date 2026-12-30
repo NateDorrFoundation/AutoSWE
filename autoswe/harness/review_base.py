@@ -17,8 +17,6 @@ def resolve_review_diff_base(task: dict, repo_cfg: dict | None = None) -> str:
     """
     base_branch = task.get("base_branch", "main")
     plan_branch = task.get("plan_branch")
-    if not plan_branch:
-        return base_branch
 
     # Deferred import avoids a provider/prompt import cycle during module load.
     from autoswe.providers.factory import get_vcs
@@ -28,6 +26,14 @@ def resolve_review_diff_base(task: dict, repo_cfg: dict | None = None) -> str:
     vcs_cfg.setdefault("repo", task["repo"])
     vcs_cfg.setdefault("provider", "github")
     work_branch = get_vcs(vcs_cfg).branch_name(task["issue_number"])
+
+    selected = plan_branch or base_branch
     if plan_branch == work_branch:
-        return base_branch
-    return plan_branch
+        selected = base_branch
+    if selected == work_branch:
+        # This also rejects a configured base_branch that names the feature
+        # branch when no plan_branch fallback is available.
+        raise ValueError(
+            f"review base {selected!r} is the work branch; choose a different base"
+        )
+    return selected
