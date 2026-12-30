@@ -385,10 +385,8 @@ class TestLockContention:
         assert events == ["first_entered", "first_exiting", "second_entered"]
 
     def test_lock_released_on_exception(self, isolated_autoswe_dir):
-        """If __enter__ succeeds but __exit__ is never called (exception), lock is released.
-
-        Portalocker releases on file close; __exit__ always closes the fh.
-        """
+        """If an exception is raised inside the with block, the lock is released
+        and uncommitted mutations are NOT persisted."""
         try:
             with LockedQueue() as lq:
                 lq.queue["x"] = {"id": "x"}
@@ -396,12 +394,12 @@ class TestLockContention:
         except ValueError:
             pass  # Expected
 
-        # Lock should be released; second entry works
+        # Lock should be released; second entry works and sees no partial write
         with LockedQueue() as lq:
-            assert "x" in lq.queue
+            assert "x" not in lq.queue
 
-    def test_queue_write_on_exception(self, isolated_autoswe_dir):
-        """Queue is written even if __exit__ is called with exception info."""
+    def test_queue_not_written_on_exception(self, isolated_autoswe_dir):
+        """Queue is NOT written if __exit__ is called with exception info."""
         try:
             with LockedQueue() as lq:
                 lq.queue["saved"] = {"id": "saved"}
@@ -409,9 +407,9 @@ class TestLockContention:
         except RuntimeError:
             pass
 
-        # Data should be persisted despite the exception
+        # Uncommitted data should NOT be persisted when an exception escaped
         with LockedQueue() as lq:
-            assert "saved" in lq.queue
+            assert "saved" not in lq.queue
 
 
 class TestLoadSaveQueue:

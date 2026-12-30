@@ -738,3 +738,338 @@ class TestLockReleasedDuringDispatch:
             f"Concurrent queue read took {read_ok[0][1]:.2f}s — the lock was "
             f"held across dispatch (F-12 regression)."
         )
+
+
+# ---------------------------------------------------------------------------
+# Section 1.4: Queue persistence, locking & PID concurrency races
+# ---------------------------------------------------------------------------
+
+
+class TestSection14PersistenceAndLocking:
+    """Tests for §1.4 fixes in queue_store.py, cli.py, and loop.py."""
+
+    def test_locked_queue_read_only_skips_write(self, isolated_autoswe_dir, monkeypatch):
+        """LockedQueue(read_only=True) must not call _atomic_write."""
+        import autoswe.core.queue_store as qs
+
+        calls = []
+        monkeypatch.setattr(qs, "_atomic_write", lambda path, data: calls.append((path, data)))
+
+        with qs.LockedQueue(read_only=True) as lq:
+            lq.queue["gh:o_r_1"] = {"id": "gh:o_r_1"}
+
+        assert calls == []
+
+    def test_locked_queue_exception_skips_write(self, isolated_autoswe_dir, monkeypatch):
+        """LockedQueue must not write when an exception escapes the with block."""
+        import autoswe.core.queue_store as qs
+
+        calls = []
+        monkeypatch.setattr(qs, "_atomic_write", lambda path, data: calls.append((path, data)))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with qs.LockedQueue() as lq:
+                lq.queue["gh:o_r_1"] = {"id": "gh:o_r_1"}
+                raise RuntimeError("boom")
+
+        assert calls == []
+
+    def test_locked_queue_unlocks_and_closes_when_write_raises(
+        self, isolated_autoswe_dir, monkeypatch,
+    ):
+        """LockedQueue must unlock and close the lock handle even if _atomic_write raises."""
+        import portalocker
+
+        import autoswe.core.queue_store as qs
+
+        unlocked = []
+        orig_unlock = portalocker.unlock
+
+        def tracking_unlock(fh):
+            unlocked.append(fh)
+            return orig_unlock(fh)
+
+        def failing_write(path, data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(portalocker, "unlock", tracking_unlock)
+        monkeypatch.setattr(qs, "_atomic_write", failing_write)
+
+        lq = qs.LockedQueue()
+        with pytest.raises(OSError, match="disk full"):
+            with lq:
+                lq.queue["gh:o_r_1"] = {"id": "gh:o_r_1"}
+
+        assert len(unlocked) == 1
+        assert lq._fh.closed
+
+    def test_atomic_write_unique_temp_fsync_and_cleanup_on_replace_error(
+        self, tmp_path, monkeypatch,
+    ):
+        """_atomic_write uses a unique temp file, calls os.fsync, and cleans up on error."""
+        import autoswe.core.queue_store as qs
+
+        target = tmp_path / "queue.json"
+        seen_tmp = []
+        fsync_calls = []
+
+        orig_replace = os.replace
+        orig_fsync = os.fsync
+
+        def tracking_fsync(fd):
+            fsync_calls.append(fd)
+            return orig_fsync(fd)
+
+        def failing_replace(src, dst):
+            seen_tmp.append(src)
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(os, "fsync", tracking_fsync)
+        monkeypatch.setattr(os, "replace", failing_replace)
+
+        with pytest.raises(OSError, match="replace failed"):
+            qs._atomic_write(target, {"a": 1})
+
+        assert len(fsync_calls) == 1
+        assert len(seen_tmp) == 1
+        assert seen_tmp[0] != str(target.with_suffix(".tmp"))
+        assert not os.path.exists(seen_tmp[0])
+        assert not target.exists()
+
+        # Verify normal write still succeeds and creates no leftover temp files.
+        monkeypatch.setattr(os, "replace", orig_replace)
+        qs._atomic_write(target, {"a": 2})
+        assert qs._load_json(target, {}) == {"a": 2}
+        assert list(tmp_path.iterdir()) == [target]
+
+    def test_cmd_queue_prune_dry_run_does_not_write_and_real_prune_deletes(
+        self, isolated_autoswe_dir, monkeypatch, capsys,
+    ):
+        """_cmd_queue_prune skips writes on dry-run and prunes under LockedQueue."""
+        from argparse import Namespace
+
+        import autoswe.cli as cli_mod
+        import autoswe.core.queue_store as qs
+
+        old_task = {
+            "id": "gh:o_r_1",
+            "owner": "o",
+            "repo": "r",
+            "issue_number": 1,
+            "autoswe_status": "fixed",
+            "last_synced": "2020-01-01T00:00:00+00:00",
+        }
+        recent_task = {
+            "id": "gh:o_r_2",
+            "owner": "o",
+            "repo": "r",
+            "issue_number": 2,
+            "autoswe_status": "fixed",
+            "last_synced": "2099-01-01T00:00:00+00:00",
+        }
+        with qs.LockedQueue() as lq:
+            lq.queue["gh:o_r_1"] = dict(old_task)
+            lq.queue["gh:o_r_2"] = dict(recent_task)
+
+        write_calls = []
+        orig_write = qs._atomic_write
+
+        def tracking_write(path, data):
+            write_calls.append(dict(data))
+            return orig_write(path, data)
+
+        monkeypatch.setattr(qs, "_atomic_write", tracking_write)
+
+        # Dry run must not write
+        cli_mod._cmd_queue_prune(Namespace(older_than_days=30, dry_run=True), {})
+        assert write_calls == []
+        out = capsys.readouterr().out
+        assert "DRY RUN" in out
+        assert "gh:o_r_1" in out
+
+        # Real prune removes only old task and persists via LockedQueue
+        cli_mod._cmd_queue_prune(Namespace(older_than_days=30, dry_run=False), {})
+        assert len(write_calls) == 1
+        remaining = qs.load_queue()
+        assert "gh:o_r_1" not in remaining
+        assert "gh:o_r_2" in remaining
+
+    def _make_dispatch_fixture(self, isolated_autoswe_dir, monkeypatch):
+        from autoswe.orch.types import Action, ApiState, TaskState, World
+        from autoswe.providers.base import NormalizedIssue
+
+        running_dir = isolated_autoswe_dir / "running"
+        running_dir.mkdir(exist_ok=True)
+        monkeypatch.setattr(loop_mod, "RUNNING_DIR", running_dir)
+        monkeypatch.setattr(cfg_mod, "RUNNING_DIR", running_dir)
+
+        slug = "gh:o_r_1"
+        queue = {
+            slug: {
+                "id": slug,
+                "owner": "o",
+                "repo": "r",
+                "issue_number": 1,
+                "title": "T",
+                "body": "B",
+                "autoswe_status": "pending",
+                "bot_comment_ids": [],
+                "first_dispatched_at": None,
+                "progress_comment_id": None,
+            }
+        }
+        from autoswe.core.queue_store import LockedQueue
+        with LockedQueue() as lq:
+            lq.queue.update(queue)
+
+        api = ApiState(
+            issue=NormalizedIssue(
+                number=1, title="T", body="B", owner="o", repo="r", state="open",
+            ),
+            comments=(),
+        )
+        ts = TaskState.from_queue(slug, queue[slug])
+        world = World(api=api, task=ts, cfg={}, repo_cfg={"provider": "github"})
+        pt = loop_mod.PollTask(slug=slug, task_state=ts, world=world)
+        action = Action(kind="fix", slug=slug)
+
+        class FakeTracker:
+            def set_status(self, issue_num, status):
+                pass
+
+            def post_comment(self, issue_num, body):
+                return 777
+
+            def update_comment(self, comment_id, body):
+                pass
+
+        return slug, queue, pt, action, FakeTracker(), running_dir
+
+    def test_dispatch_task_persists_queue_before_run(
+        self, isolated_autoswe_dir, monkeypatch,
+    ):
+        """_dispatch_task persists status, timestamp, and comment IDs BEFORE run()."""
+        from autoswe.core.queue_store import load_queue
+        from autoswe.orch.run import DispatchResult
+
+        slug, queue, pt, action, tracker, _running_dir = self._make_dispatch_fixture(
+            isolated_autoswe_dir, monkeypatch,
+        )
+
+        observed = {}
+
+        def fake_run(action_, world_, progress_callback=None, attachments=None):
+            on_disk = load_queue()[slug]
+            observed["autoswe_status"] = on_disk.get("autoswe_status")
+            observed["first_dispatched_at"] = on_disk.get("first_dispatched_at")
+            observed["progress_comment_id"] = on_disk.get("progress_comment_id")
+            observed["bot_comment_ids"] = list(on_disk.get("bot_comment_ids") or [])
+            return DispatchResult("DONE_SUMMARY\tfixed\tabc")
+
+        monkeypatch.setattr(loop_mod, "run", fake_run)
+        monkeypatch.setattr(loop_mod, "emit", lambda a, r, w: [])
+
+        loop_mod._dispatch_task(
+            pt, action, tracker, {"provider": "github"}, "github",
+            {}, queue, "2026-06-01T00:00:00Z",
+        )
+
+        assert observed["autoswe_status"] == "fixing"
+        assert observed["first_dispatched_at"] == "2026-06-01T00:00:00Z"
+        assert observed["progress_comment_id"] == 777
+        assert 777 in observed["bot_comment_ids"]
+
+    def test_dispatch_task_refuses_live_pid_and_replaces_stale_pid(
+        self, isolated_autoswe_dir, monkeypatch,
+    ):
+        """_dispatch_task skips when a live PID owns the lock and replaces stale PIDs."""
+        from autoswe.orch.run import DispatchResult
+
+        slug, queue, pt, action, tracker, running_dir = self._make_dispatch_fixture(
+            isolated_autoswe_dir, monkeypatch,
+        )
+        pid_path = running_dir / "gh_o_r_1.pid"
+
+        run_calls = []
+        monkeypatch.setattr(
+            loop_mod, "run",
+            lambda *a, **kw: run_calls.append(True) or DispatchResult("DONE_SUMMARY\tok\tabc"),
+        )
+        monkeypatch.setattr(loop_mod, "emit", lambda a, r, w: [])
+
+        # Live PID file: must refuse and preserve existing PID file
+        pid_path.write_text(str(os.getpid()))
+        loop_mod._dispatch_task(
+            pt, action, tracker, {"provider": "github"}, "github",
+            {}, queue, "2026-06-01T00:00:00Z",
+        )
+        assert run_calls == []
+        assert pid_path.exists()
+        assert pid_path.read_text().strip() == str(os.getpid())
+
+        # Stale PID file: must clean up, acquire exclusively, and run
+        pid_path.write_text("99999999")
+        loop_mod._dispatch_task(
+            pt, action, tracker, {"provider": "github"}, "github",
+            {}, queue, "2026-06-01T00:00:00Z",
+        )
+        assert len(run_calls) == 1
+        assert not pid_path.exists()  # cleaned up in finally
+
+    def test_is_pid_alive_posix_permission_error_and_lookup_error(self, monkeypatch):
+        """POSIX: PermissionError means alive; ProcessLookupError means dead."""
+        monkeypatch.setattr(os, "name", "posix")
+
+        def raise_perm(pid, sig):
+            raise PermissionError("EPERM")
+
+        def raise_lookup(pid, sig):
+            raise ProcessLookupError("ESRCH")
+
+        monkeypatch.setattr(os, "kill", raise_perm)
+        assert loop_mod._is_pid_alive(1234) is True
+
+        monkeypatch.setattr(os, "kill", raise_lookup)
+        assert loop_mod._is_pid_alive(1234) is False
+
+    def test_is_pid_alive_windows_exit_code(self, monkeypatch):
+        """Windows: _is_pid_alive checks GetExitCodeProcess == STILL_ACTIVE (259)."""
+        import ctypes
+        import ctypes.wintypes
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(os, "name", "nt")
+
+        def make_fake_kernel32(exit_code_value, get_exit_ok=1, handle=42):
+            closed = []
+
+            class FakeKernel32:
+                def OpenProcess(self, access, inherit, pid):
+                    return handle
+
+                def GetExitCodeProcess(self, h, out_ptr):
+                    out_ptr._obj.value = exit_code_value
+                    return get_exit_ok
+
+                def CloseHandle(self, h):
+                    closed.append(h)
+
+            return FakeKernel32(), closed
+
+        # STILL_ACTIVE (259) -> True, handle closed
+        k32, closed = make_fake_kernel32(259)
+        monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=k32), raising=False)
+        assert loop_mod._is_pid_alive(1234) is True
+        assert closed == [42]
+
+        # Exited (0) -> False, handle closed
+        k32, closed = make_fake_kernel32(0)
+        monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=k32), raising=False)
+        assert loop_mod._is_pid_alive(1234) is False
+        assert closed == [42]
+
+        # OpenProcess returned 0 -> False
+        k32, closed = make_fake_kernel32(259, handle=0)
+        monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=k32), raising=False)
+        assert loop_mod._is_pid_alive(1234) is False
+        assert closed == []

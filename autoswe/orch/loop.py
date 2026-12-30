@@ -219,16 +219,45 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         import ctypes  # deferred import: Windows-only; kept local so this module imports cleanly on POSIX
+        import ctypes.wintypes
         handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if handle:
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
             ctypes.windll.kernel32.CloseHandle(handle)
-            return True
-        return False
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
     except (ProcessLookupError, OSError):
         return False
+
+
+def _acquire_pid_lock(pid_path, slug: str) -> bool:
+    """Atomically create *pid_path* using exclusive creation.
+
+    Returns True if this process now owns the PID lock, False if another live
+    process already holds it (or won the race to create it).
+    """
+    pid_bytes = str(os.getpid()).encode("ascii")
+    for attempt in range(2):
+        try:
+            fd = os.open(pid_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            if attempt == 0 and not _is_task_running(slug):
+                # Stale/corrupt PID file was cleaned up by _is_task_running; retry once.
+                continue
+            return False
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(pid_bytes)
+        return True
+    return False
 
 
 def _is_task_running(slug: str) -> bool:
@@ -369,11 +398,14 @@ def _dispatch_task(
     RUNNING_DIR.mkdir(parents=True, exist_ok=True)
     pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
     try:
-        pid_path.write_text(str(os.getpid()))
-        log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
+        acquired = _acquire_pid_lock(pid_path, slug)
     except OSError as e:
         log(f"[ERROR] Failed to create PID file: {e}")
         return
+    if not acquired:
+        log(f"[DISPATCH] {slug} already locked/running, skipping")
+        return
+    log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
 
     issue_handler = None
     # Per-task attachment temp dir (issue #290): ingested at task setup below
@@ -431,6 +463,11 @@ def _dispatch_task(
             # dispatch can crash before the emit-time bookkeeping, and an
             # untracked progress comment must never read back as a user reply.
             record_bot_comment_id(task_entry, progress.comment_id)
+
+        # Persist in-flight dispatch state before the potentially long run()
+        # so autoswe_status, first_dispatched_at, progress_comment_id, and
+        # bot_comment_ids survive SIGKILL/OOM/crash mid-run.
+        save_queue(queue)
 
         if action.kind in ("plan", "fix", "review", "retry"):
             attachment_set = _ingest_task_attachments(

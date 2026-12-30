@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from autoswe.commands import setup
 from autoswe.core.config import QUEUE_FILE, load_config, load_repos_config
 from autoswe.core.logging_utils import get_debug_logger, log
-from autoswe.core.queue_store import _atomic_write, _load_json
+from autoswe.core.queue_store import LockedQueue, _load_json, load_queue
 from autoswe.core.slug import make_slug
 from autoswe.orch.loop import poll as orch_poll
 from autoswe.providers.factory import build_repo_cfg, get_tracker, provider_names
@@ -247,18 +247,10 @@ def _cmd_queue_status(args, cfg):
             print(ci_summary)
 
 
-def _cmd_queue_prune(args, cfg):
-    """Remove old done/skipped/closed tasks from the queue."""
-    older_than_days = getattr(args, "older_than_days", 30) or 30
-    dry_run = getattr(args, "dry_run", False)
-
+def _prune_candidates(queue: dict, older_than_days: int) -> list[tuple[str, dict, float]]:
+    """Return queue entries eligible for pruning: (slug, task, age_days)."""
     # Deferred import: only needed for prune; keeps labels module unloaded on other CLI paths.
     from autoswe.tracking.labels import COMPLETED_STATUSES
-
-    queue = _load_json(QUEUE_FILE, {})
-    if not queue:
-        print("Queue is empty. Nothing to prune.")
-        return
 
     now = datetime.now(timezone.utc)
     prune_statuses = COMPLETED_STATUSES | {"skipped"}
@@ -280,21 +272,41 @@ def _cmd_queue_prune(args, cfg):
             else:
                 # No last_synced — too old to keep
                 pruned.append((slug, task, float("inf")))
+    return pruned
 
-    if not pruned:
-        print("No tasks match the prune criteria.")
-        return
+
+def _cmd_queue_prune(args, cfg):
+    """Remove old done/skipped/closed tasks from the queue."""
+    older_than_days = getattr(args, "older_than_days", 30) or 30
+    dry_run = getattr(args, "dry_run", False)
 
     if dry_run:
+        queue = load_queue()
+        if not queue:
+            print("Queue is empty. Nothing to prune.")
+            return
+        pruned = _prune_candidates(queue, older_than_days)
+        if not pruned:
+            print("No tasks match the prune criteria.")
+            return
         print(f"[DRY RUN] Would prune {len(pruned)} task(s) older than {older_than_days} days:")
         for slug, task, age_days in pruned:
             status = task.get("autoswe_status") or "gh_closed"
             print(f"  {slug} (status={status}, age={age_days:.0f}d)")
         return
 
-    # Actually prune
-    for slug, _task, _age in pruned:
-        del queue[slug]
+    with LockedQueue() as lq:
+        if not lq.queue:
+            lq._read_only = True
+            print("Queue is empty. Nothing to prune.")
+            return
+        pruned = _prune_candidates(lq.queue, older_than_days)
+        if not pruned:
+            lq._read_only = True
+            print("No tasks match the prune criteria.")
+            return
+        for slug, _task, _age in pruned:
+            del lq.queue[slug]
+        remaining = len(lq.queue)
 
-    _atomic_write(QUEUE_FILE, queue)
-    print(f"Pruned {len(pruned)} task(s). Remaining: {len(queue)}.")
+    print(f"Pruned {len(pruned)} task(s). Remaining: {remaining}.")
