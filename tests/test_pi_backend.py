@@ -1848,6 +1848,7 @@ def test_run_env_agent_dir_maps_to_pi_coding_agent_dir(monkeypatch):
 
 def test_run_env_agent_dir_absent_leaves_env_unset(monkeypatch):
     """No agent_dir field → PI_CODING_AGENT_DIR is not injected."""
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
     proc = _mock_process(stdout=_jsonl(
         {"type": "session", "id": "s", "version": 3},
         {"type": "message_end",
@@ -2010,8 +2011,10 @@ def test_pi_mcp_comment_env_routed_into_subprocess_env():
     assert env["AUTOSWE_SUPPRESS_POSTING"] == "1"
 
 
-def test_pi_mcp_no_comment_server_no_env_route():
+def test_pi_mcp_no_comment_server_no_env_route(monkeypatch):
     """Without autoswe_comment in mcp_servers, no comment env is routed."""
+    monkeypatch.delenv("AUTOSWE_COMMENT_ID", raising=False)
+    monkeypatch.delenv("AUTOSWE_SUPPRESS_POSTING", raising=False)
     proc = _mock_process(stdout=_jsonl(
         {"type": "session", "id": "s", "version": 3},
         {"type": "message_end",
