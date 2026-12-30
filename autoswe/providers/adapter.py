@@ -73,12 +73,10 @@ def read_ci(
     if task_entry.get("autoswe_status") not in CI_WATCH_STATUSES:
         return None
 
-    branch = task_entry.get("plan_branch")
-    if not branch:
-        try:
-            branch = vcs.branch_name(task_entry["issue_number"])
-        except Exception:
-            return None
+    try:
+        branch = vcs.branch_name(task_entry["issue_number"])
+    except Exception:
+        return None
     if not branch:
         return None
 

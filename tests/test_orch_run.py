@@ -238,6 +238,7 @@ def test_run_fix_ci_trigger_appends_ci_failures():
     )
 
     fake_vcs = MagicMock()
+    fake_vcs.branch_name.return_value = "autoswe/issue-42"
     fake_vcs.get_ci_failures.return_value = [
         MagicMock(check="build", url="https://x/run/1", excerpt="AssertionError: boom"),
     ]
@@ -254,6 +255,34 @@ def test_run_fix_ci_trigger_appends_ci_failures():
     assert "AssertionError: boom" in guidance_arg
     assert "build" in guidance_arg
     assert "CI failed on the pushed branch." in guidance_arg
+
+
+def test_run_fix_ci_trigger_ignores_plan_branch_for_ci_failures():
+    """plan_branch is the target/base branch (e.g. develop), not the pushed work branch."""
+    world = _make_world(
+        plan_branch="develop",
+        ci=CIStatus(state="failure", head_sha="abc123", failing=["build"]),
+    )
+    action = Action(
+        kind="fix", slug=world.task.slug, trigger="ci",
+        guidance="CI failed on the pushed branch.",
+    )
+
+    fake_vcs = MagicMock()
+    fake_vcs.branch_name.return_value = "autoswe/issue-42"
+    fake_vcs.get_ci_failures.return_value = [
+        MagicMock(check="build", url="https://x/run/1", excerpt="AssertionError: boom"),
+    ]
+
+    with patch("autoswe.providers.factory.get_vcs", return_value=fake_vcs), \
+         patch("autoswe.orch.run._run_fix_with_sync") as mock_fix:
+        mock_fix.return_value = HandlerResult("DONE_SUMMARY\tfixed\tabc123")
+        run(action, world)
+
+    fake_vcs.branch_name.assert_called_once_with(42)
+    fake_vcs.get_ci_failures.assert_called_once_with(
+        "autoswe/issue-42", "abc123", max_chars=4000,
+    )
 
 
 def test_run_fix_ci_trigger_no_failures_leaves_guidance_unchanged():

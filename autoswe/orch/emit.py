@@ -829,7 +829,7 @@ def emit(
             task_owner=task.owner,
             task_repo=task.repo,
             issue_num=task.issue_number,
-            plan_branch=task.plan_branch,
+            plan_branch=None,
             provider=task.provider,
             cost_usd=result.cost_usd,
             duration_seconds=result.duration_seconds,
@@ -886,7 +886,7 @@ def emit(
             # when /plan --branch <b> pinned it, else the configured base_branch
             # (issue #308, supersedes #196 — the PR merges back into the
             # reference branch, keeping the branching model clean).
-            pr_base = task.plan_branch or task.base_branch
+            pr_base = action.plan_branch or task.plan_branch or task.base_branch
             # Build PR body from task data for context
             body_parts = [f"Fixes #{task.issue_number}"]
             issue_body = task.body or ""
@@ -951,7 +951,7 @@ def emit(
         # until a /fix re-runs the gate green.
         detail, commit_sha = _parse_tests_failed(done)
         branch = _resolve_branch(
-            task.owner, task.repo, task.issue_number, task.plan_branch, task.provider,
+            task.owner, task.repo, task.issue_number, None, task.provider,
         )
         lines = [
             f"🧪 **Test gate failed** — the branch suite is red, so "

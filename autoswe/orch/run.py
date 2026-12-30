@@ -244,7 +244,7 @@ def _append_ci_failures(guidance: str, world: World, cfg: dict, repo_cfg: dict) 
     try:
         from autoswe.providers.factory import get_vcs
         vcs = get_vcs(repo_cfg)
-        branch = world.task.plan_branch or vcs.branch_name(world.task.issue_number)
+        branch = vcs.branch_name(world.task.issue_number)
         max_chars = cfg.get("CI_LOG_MAX_CHARS", 4000)
         failures = vcs.get_ci_failures(branch, ci.head_sha, max_chars=max_chars)
     except Exception as e:
