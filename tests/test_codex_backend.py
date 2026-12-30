@@ -2063,6 +2063,35 @@ def test_codex_stream_limit_stdout_truncates(monkeypatch):
     assert result.text, "Some text should be collected before the limit is hit"
 
 
+def test_codex_stream_limit_logs_stats_summary(monkeypatch):
+    """stdout exceeding _MAX_STREAM_BYTES logs a compact event-type byte summary."""
+    from autoswe.harness.backends import codex as codex_mod
+
+    backend = CodexBackend()
+    spec = RunSpec(model="gpt-5.6-terra", prompt="Fix", cwd="/tmp", mode="read_write")
+    line = json.dumps({
+        "type": "item.completed",
+        "item": {"id": "i1", "type": "command_execution", "aggregated_output": "x" * 2048},
+    }) + "\n"
+    logged: list[str] = []
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=_MockProcess(stdout=line))
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            monkeypatch.setattr(codex_mod, "_MAX_STREAM_BYTES", 256)
+            monkeypatch.setattr(codex_mod, "log", logged.append)
+            return await _run_backend(backend, spec)
+
+    result = asyncio.run(_run())
+    assert result.subtype == "error"
+    assert result.ok is False
+    overflow_lines = [m for m in logged if "stdout exceeded" in m]
+    assert len(overflow_lines) == 1
+    assert "lines=1" in overflow_lines[0]
+    assert "type=item.completed" in overflow_lines[0]
+    assert "tool=command_execution" in overflow_lines[0]
+
+
 def test_codex_stream_limit_within_bounds():
     """Normal-sized stream (~1KB) completes without hitting the limit."""
     backend = CodexBackend()

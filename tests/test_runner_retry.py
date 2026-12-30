@@ -354,6 +354,46 @@ def test_runner_retries_on_backend_own_exception():
     assert backend.attempts == 2, f"Expected 2 attempts, got {backend.attempts}"
 
 
+def test_runner_retries_claude_frame_sdk_error_with_fresh_attempt():
+    """Claude frame failures use the SDK retry tuple and start a new run."""
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness import runner
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    class FrameBackend:
+        def __init__(self):
+            self.attempts = 0
+
+        @classmethod
+        def capabilities(cls):
+            return {"resume", "progress_stream"}
+
+        @classmethod
+        def retryable_subtypes(cls):
+            return set()
+
+        @classmethod
+        def retryable_exceptions(cls):
+            return ClaudeCodeBackend.retryable_exceptions()
+
+        def run(self, spec):
+            async def _go():
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise ClaudeSDKError("bounded frame failure; retry")
+                return _make_result("success")
+
+            return _go()
+
+    backend = FrameBackend()
+    with patch("autoswe.harness.runner.ClaudeCodeBackend", return_value=backend):
+        result = runner.run("test", cwd=".", cfg=_cfg(retries=1))
+
+    assert result.subtype == "success"
+    assert backend.attempts == 2
+
+
 def test_runner_does_not_retry_on_foreign_exception():
     """An exception NOT in the backend's set is raised, not retried.
 

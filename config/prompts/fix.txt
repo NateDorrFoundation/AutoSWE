@@ -17,6 +17,12 @@ IMPORTANT: Use relative paths for ALL file operations (Read, Edit, Write, Bash).
 
 As you work, periodically call `{{UPDATE_PROGRESS_TOOL}}` to update the sticky progress comment with what you're doing (e.g., "Reading files...", "Editing foo.py", "Running tests. ..").
 
+## Tool Usage Discipline
+
+- Stay within the current repo worktree; never recursively search `~/.claude`, session logs, `node_modules`, `.venv`, or installed site-packages.
+- Use narrow `Grep`/`rg` patterns scoped to specific subdirectories or files, with small match limits (e.g. `head_limit` / `-m 20`) and minimal context (`-C 0` or `-C 2`).
+- Use ranged `Read` calls (`offset` + `limit`) on large files or tests instead of dumping entire files into context.
+
 ---
 
 ## Fix Workflow

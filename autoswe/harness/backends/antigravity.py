@@ -97,6 +97,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.mcp_config import (
     antigravity_mcp_config_path,
@@ -1964,12 +1965,15 @@ class AntigravityBackend:
             poller crash (pi #251 path).
             """
             if process.stdout:
-                total_bytes = 0
+                stats = StreamStats()
                 while True:
                     try:
                         raw = await process.stdout.readline()
                     except ValueError:
-                        log(f"[ANTIGRAVITY] single JSON line exceeded the StreamReader limit ({_MAX_STREAM_BYTES + 1} bytes) — truncating stream")
+                        log(
+                            f"[ANTIGRAVITY] single JSON line exceeded the StreamReader limit "
+                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                        )
                         acc.error_flag = True
                         # read() not readline(): a pathological child may
                         # write non-newline data, which would block readline.
@@ -1980,9 +1984,13 @@ class AntigravityBackend:
                         break
                     if not raw:
                         break
-                    total_bytes += len(raw)
-                    if total_bytes > _MAX_STREAM_BYTES:
-                        log(f"[ANTIGRAVITY] stdout exceeded {_MAX_STREAM_BYTES} bytes — truncating stream")
+                    if stats.total_bytes + len(raw) > _MAX_STREAM_BYTES:
+                        text = raw.decode("utf-8", errors="replace")
+                        stats.record(len(raw), text)
+                        log(
+                            f"[ANTIGRAVITY] stdout exceeded {_MAX_STREAM_BYTES} bytes — "
+                            f"truncating stream ({stats.summary()})"
+                        )
                         acc.error_flag = True
                         while True:
                             leftover = await process.stdout.read(64 * 1024)
@@ -1990,7 +1998,13 @@ class AntigravityBackend:
                                 break
                         break
                     text = raw.decode("utf-8", errors="replace")
+                    stats.record(len(raw), text)
                     _parse_line(text, acc=acc, callback=spec.progress_callback)
+                _dbg.debug(
+                    "[ANTIGRAVITY] stdout complete bytes=%d (%s)",
+                    stats.total_bytes,
+                    stats.summary(),
+                )
 
         # gather runs the stdin writer and both stream readers together, plus
         # process.wait() so the returncode is reaped when the streams close.

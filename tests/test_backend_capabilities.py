@@ -534,17 +534,19 @@ def _capture_claude_options(spec):
     return captured["options"]
 
 
-def _claude_post_tool_use_callback(options):
-    """Return the Task/TaskOutput PostToolUse callback from captured options."""
+def _claude_post_tool_use_callback(options, matcher: str = "Task|TaskOutput"):
+    """Return the PostToolUse callback for *matcher* from captured options."""
     matchers = options.hooks["PostToolUse"]
-    assert len(matchers) == 1
-    assert matchers[0].matcher == "Task|TaskOutput"
-    assert len(matchers[0].hooks) == 1
-    return matchers[0].hooks[0]
+    assert len(matchers) == 2
+    by_matcher = {m.matcher: m for m in matchers}
+    assert set(by_matcher) == {"Task|TaskOutput", "Read|Grep|Glob|Bash"}
+    target = by_matcher[matcher]
+    assert len(target.hooks) == 1
+    return target.hooks[0]
 
 
 def test_claude_sets_two_mib_sdk_buffer():
-    """The SDK's default 1 MiB stdout frame limit must be raised explicitly."""
+    """Retain the existing SDK setting; raw frames are bounded separately."""
     from autoswe.harness.backends.base import RunSpec
 
     options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
@@ -579,7 +581,7 @@ def test_claude_post_tool_use_hook_preserves_pre_tool_use():
 
 
 def test_claude_bounds_duplicated_task_output_without_mutating_input():
-    """Oversized output/result copies are bounded but schema and metadata remain."""
+    """Large duplicate copies are deduplicated, bounded, and metadata remains."""
     import asyncio
     import copy
     import json
@@ -608,9 +610,9 @@ def test_claude_bounds_duplicated_task_output_without_mutating_input():
     assert hook_output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
     bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
     bounded_task = bounded["task"]
-    for field in ("output", "result"):
-        assert len(bounded_task[field]) == cc._TASK_OUTPUT_STRING_LIMIT
-        assert bounded_task[field].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert len(bounded_task["output"]) == cc._TASK_OUTPUT_STRING_LIMIT
+    assert bounded_task["output"].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded_task["result"] == cc._TASK_OUTPUT_DUPLICATE_MARKER
     assert bounded_task["task_id"] == "task-1"
     assert bounded_task["status"] == "completed"
     assert bounded["retrieval_status"] == "success"
@@ -659,6 +661,112 @@ def test_claude_bounds_nested_task_payload_and_direct_string():
     assert len(direct_bounded) == cc._TASK_OUTPUT_STRING_LIMIT
 
 
+def test_claude_oversized_unrelated_metadata_is_bounded_without_field_changes():
+    """The frame ceiling also applies when task fields need no rewriting."""
+    import asyncio
+    import copy
+    import json
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="read_write"))
+    callback = _claude_post_tool_use_callback(options)
+    response = {
+        "task": {"output": "small", "result": "small"},
+        "metadata": "z" * (cc.FRAME_LIMIT_BYTES + 1),
+    }
+    input_data = {"tool_response": response}
+    original = copy.deepcopy(input_data)
+
+    hook_output = asyncio.run(callback(input_data, "tool-use-id", {"signal": None}))
+    bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
+
+    assert bounded["task"] == response["task"]
+    assert bounded["metadata"].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert len(bounded["metadata"].encode("utf-8")) <= cc._TASK_OUTPUT_STRING_LIMIT
+    serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8")) <= cc.FRAME_LIMIT_BYTES
+    assert input_data == original
+
+
+@pytest.mark.parametrize("shape", ["root_dict", "root_list", "nested_dict"])
+def test_claude_oversized_fallback_preserves_response_shapes(shape):
+    """Oversized fallback retains root/list/dict containers and distinct results."""
+    import asyncio
+    import json
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="read_write"))
+    callback = _claude_post_tool_use_callback(options)
+    output = "x" * (cc._TASK_OUTPUT_STRING_LIMIT + 100)
+    result = "y" * (cc._TASK_OUTPUT_STRING_LIMIT + 100)
+    metadata = "z" * cc.FRAME_LIMIT_BYTES
+    if shape == "root_dict":
+        response = {
+            "output": {"text": output},
+            "result": [result],
+            "metadata": metadata,
+        }
+    elif shape == "root_list":
+        response = [{"output": {"text": output}, "result": [result]}, metadata]
+    else:
+        response = {
+            "task": [{"output": {"text": output}, "result": [result]}],
+            "metadata": metadata,
+        }
+
+    hook_output = asyncio.run(
+        callback({"tool_response": response}, "tool-use-id", {"signal": None})
+    )
+    bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
+
+    if shape == "root_dict":
+        assert isinstance(bounded, dict)
+        assert isinstance(bounded["output"], dict)
+        assert isinstance(bounded["result"], list)
+        assert bounded["result"][0] != cc._TASK_OUTPUT_DUPLICATE_MARKER
+    elif shape == "root_list":
+        assert isinstance(bounded, list)
+        assert len(bounded) == 2
+        assert isinstance(bounded[0]["output"], dict)
+        assert isinstance(bounded[0]["result"], list)
+        assert bounded[0]["result"][0] != cc._TASK_OUTPUT_DUPLICATE_MARKER
+    else:
+        assert isinstance(bounded["task"], list)
+        assert isinstance(bounded["task"][0]["output"], dict)
+        assert isinstance(bounded["task"][0]["result"], list)
+        assert bounded["task"][0]["result"][0] != cc._TASK_OUTPUT_DUPLICATE_MARKER
+
+    serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8")) <= cc.FRAME_LIMIT_BYTES
+
+
+def test_claude_oversized_shape_without_fit_raises_controlled_error(monkeypatch):
+    """Do not discard schema or return a false placeholder when no fit exists."""
+    import asyncio
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="plan"))
+    callback = _claude_post_tool_use_callback(options)
+    monkeypatch.setattr(cc, "FRAME_LIMIT_BYTES", 128)
+    huge_key = "k" * 1024
+    response = {
+        "task": {"output": "small", "result": "small"},
+        "metadata": {huge_key: "value"},
+    }
+
+    with pytest.raises(cc.FrameSanitizationError) as exc_info:
+        asyncio.run(callback({"tool_response": response}, "tool-use-id", {"signal": None}))
+
+    assert "could not be bounded" in str(exc_info.value)
+    assert huge_key not in str(exc_info.value)
+
+
 def test_claude_post_tool_use_leaves_small_unrelated_and_malformed_inputs_alone():
     """The hook is a no-op unless it actually bounds a supported payload."""
     import asyncio
@@ -687,6 +795,36 @@ def test_claude_post_tool_use_leaves_small_unrelated_and_malformed_inputs_alone(
     ]
     for input_data in inputs:
         assert asyncio.run(callback(input_data, "tool-use-id", {"signal": None})) == {}
+
+
+def test_claude_non_task_post_tool_use_bounds_at_64kib_and_preserves_small():
+    """Read|Grep|Glob|Bash PostToolUse bounds oversized strings to 64 KiB only."""
+    import asyncio
+    import copy
+
+    from autoswe.harness.backends import claude_code as cc
+    from autoswe.harness.backends.base import RunSpec
+
+    options = _capture_claude_options(RunSpec(prompt="p", cwd="/tmp", mode="read_write"))
+    callback = _claude_post_tool_use_callback(options, matcher="Read|Grep|Glob|Bash")
+
+    # Small result is untouched (returns {}).
+    assert asyncio.run(
+        callback({"tool_response": {"stdout": "ok\n"}}, "id-1", {"signal": None})
+    ) == {}
+
+    # Oversized result is truncated to 64 KiB UTF-8 without mutating input.
+    big = "é" * (cc._TOOL_OUTPUT_STRING_LIMIT)  # 128 KiB UTF-8
+    input_data = {"tool_response": {"stdout": big, "exit_code": 0}, "tool_name": "Bash"}
+    original = copy.deepcopy(input_data)
+
+    hook_output = asyncio.run(callback(input_data, "id-2", {"signal": None}))
+    assert input_data == original
+    assert hook_output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    bounded = hook_output["hookSpecificOutput"]["updatedToolOutput"]
+    assert len(bounded["stdout"].encode("utf-8")) <= cc._TOOL_OUTPUT_STRING_LIMIT
+    assert bounded["stdout"].endswith(cc._TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded["exit_code"] == 0
 
 
 def test_claude_wires_fork_session_flag_on_retry_spec():

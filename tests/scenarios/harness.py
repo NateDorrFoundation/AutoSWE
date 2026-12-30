@@ -499,6 +499,12 @@ def patched_world(
                 question_posted=resp.get("question_posted", False),
                 plan_posted_body=resp.get("plan_posted_body"),
             )
+        if row_meta and row_meta.get("claude_frame_error"):
+            from claude_agent_sdk import ClaudeSDKError
+
+            cl_fake.script_fail(
+                ClaudeSDKError(str(row_meta["claude_frame_error"]))
+            )
 
     # Load state into the API fake
     fake.load(state)

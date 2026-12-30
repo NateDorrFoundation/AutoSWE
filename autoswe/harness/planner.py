@@ -424,6 +424,19 @@ def _plan_session(
     dbg.debug("PLAN: sdk returned subtype=%s session=%s len=%d", result.subtype, result.session_id, len(result.text or ""))
     dbg.debug("PLAN OUTPUT (%d chars):\n%s", len(result.text or ""), (result.text or "")[:4000])
 
+    if (
+        not result.ok
+        and not result.plan_posted
+        and not result.question_posted
+        and not state.get("asked_question_md")
+    ):
+        return HandlerResult(
+            f"FAILED: plan ended with subtype={result.subtype}",
+            cost_usd=result.cost_usd,
+            duration_seconds=result.duration_seconds,
+            session_id=result.session_id,
+        )
+
     done_content, plan_file_path = _interpret_plan_result(
         result, state, harness,
         task=task, repo_cfg=repo_cfg, progress_callback=progress_callback,

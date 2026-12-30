@@ -1,0 +1,552 @@
+"""Regression tests for raw Claude Task/TaskOutput frame bounding."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from unittest.mock import patch
+
+import pytest
+
+from autoswe.harness.backends.claude_frames import (
+    FRAME_LIMIT_BYTES,
+    TASK_FIELD_LIMIT_BYTES,
+    TASK_OUTPUT_DUPLICATE_MARKER,
+    TASK_OUTPUT_TRUNCATION_MARKER,
+    FrameSanitizationError,
+    _SanitizingReceiveStream,
+    _SanitizingTransport,
+    bound_task_output_value,
+    sanitize_ndjson_frame,
+)
+
+
+class _FakeReceiveStream:
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for chunk in self.chunks:
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+async def _collect(stream):
+    return [chunk async for chunk in stream]
+
+
+def test_duplicate_raw_frame_over_two_mib_is_bounded_before_guard():
+    payload = "x" * (2 * 1024 * 1024)
+    frame = {
+        "type": "user",
+        "tool_use_result": {
+            "task": {"output": payload, "result": payload},
+            "retrieval_status": "success",
+        },
+    }
+    original = copy.deepcopy(frame)
+    line = json.dumps(frame)
+
+    sanitized = sanitize_ndjson_frame(line)
+    bounded = json.loads(sanitized)["tool_use_result"]["task"]
+
+    assert frame == original
+    assert len(bounded["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded["output"].endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded["result"] == TASK_OUTPUT_DUPLICATE_MARKER
+    assert len(sanitized.encode("utf-8")) <= FRAME_LIMIT_BYTES
+    assert payload not in sanitized
+
+
+def test_utf8_byte_limit_and_different_values_are_independent():
+    output = "é" * TASK_FIELD_LIMIT_BYTES
+    result = "y" * (TASK_FIELD_LIMIT_BYTES + 100)
+    value = {"task": {"output": output, "result": result}}
+
+    bounded, changed = bound_task_output_value(value)
+
+    assert changed
+    assert value["task"]["output"] == output
+    assert len(bounded["task"]["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert len(bounded["task"]["result"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded["task"]["output"].endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+    assert bounded["task"]["result"].endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_identical_large_copies_are_deduplicated():
+    payload = "same" * (TASK_FIELD_LIMIT_BYTES // 4 + 1)
+    bounded, changed = bound_task_output_value(
+        {"task": {"output": payload, "result": payload}}
+    )
+
+    assert changed
+    assert len(bounded["task"]["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded["task"]["result"] == TASK_OUTPUT_DUPLICATE_MARKER
+
+
+def test_single_output_shape_is_bounded_without_tool_id():
+    line = json.dumps({"tool_use_result": {"output": "x" * 40000}})
+
+    bounded = json.loads(sanitize_ndjson_frame(line))["tool_use_result"]
+
+    assert len(bounded["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded["output"].endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_direct_raw_string_uses_field_limit_without_tool_id():
+    line = json.dumps({"toolUseResult": "x" * (TASK_FIELD_LIMIT_BYTES + 100)})
+
+    bounded = json.loads(sanitize_ndjson_frame(line))["toolUseResult"]
+
+    assert len(bounded.encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_serialized_task_string_is_bounded():
+    task = json.dumps({"output": "x" * 40000, "result": "y" * 40000})
+    line = json.dumps({"tool_use_result": {"task": task}})
+
+    bounded = json.loads(sanitize_ndjson_frame(line))["tool_use_result"]["task"]
+
+    assert isinstance(bounded, str)
+    assert len(bounded.encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert bounded.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_unrepairable_frame_uses_controlled_error_without_payload():
+    line = json.dumps(
+        {
+            "tool_use_result": {
+                "task": {"output": "x" * 40000, "result": "y" * 40000}
+            },
+            "metadata": "z" * FRAME_LIMIT_BYTES,
+        }
+    )
+
+    with pytest.raises(FrameSanitizationError) as exc_info:
+        sanitize_ndjson_frame(line)
+
+    assert "zzzz" not in str(exc_info.value)
+    assert "40000" not in str(exc_info.value)
+
+
+def test_split_stream_sanitizes_and_preserves_control_frames():
+    assistant = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "id": "task-1", "name": "TaskOutput"}]
+        },
+    }
+    result = {
+        "type": "user",
+        "parent_tool_use_id": "task-1",
+        "tool_use_result": {"output": "q" * (2 * 1024 * 1024)},
+    }
+    small = json.dumps({"type": "control", "value": "ok"})
+    raw = "\n".join((json.dumps(assistant), json.dumps(result), small, "status"))
+    source = _FakeReceiveStream([raw[:17], raw[17:100000], raw[100000:]])
+    stream = _SanitizingReceiveStream(source)
+
+    async def exercise():
+        lines = await _collect(stream)
+        await stream.aclose()
+        return lines
+
+    lines = asyncio.run(exercise())
+    output = "".join(lines)
+    assert json.dumps(assistant) in output
+    assert small in output
+    assert "status" in output
+    sanitized_result = next(
+        json.loads(line)
+        for line in lines
+        if line.startswith("{") and '"tool_use_result"' in line
+    )
+    bounded = sanitized_result["tool_use_result"]
+    assert len(bounded["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert source.closed
+
+
+def test_small_control_and_non_json_frames_pass_through():
+    for line in ('{"type":"control"}', "status", "[SandboxDebug] debug", ""):
+        assert sanitize_ndjson_frame(line) == line
+
+
+def test_non_string_tool_name_is_ignored_safely():
+    line = json.dumps(
+        {"message": {"content": [{"type": "tool_use", "name": ["Task"]}]}}
+    )
+
+    assert sanitize_ndjson_frame(line) == line
+
+
+def test_oversized_unterminated_stream_chunk_is_controlled_error(monkeypatch):
+    import autoswe.harness.backends.claude_frames as frames
+
+    monkeypatch.setattr(frames, "MAX_RAW_FRAME_BYTES", 32)
+    source = _FakeReceiveStream(["x" * 33])
+    stream = _SanitizingReceiveStream(source)
+
+    with pytest.raises(FrameSanitizationError):
+        asyncio.run(_collect(stream))
+    assert isinstance(stream.frame_error, FrameSanitizationError)
+
+
+def test_malformed_json_frame_is_controlled_error():
+    for line in ('{"tool_use_result":', '{"metadata":'):
+        with pytest.raises(FrameSanitizationError) as exc_info:
+            sanitize_ndjson_frame(line)
+
+        assert line not in str(exc_info.value)
+
+
+def test_unterminated_malformed_json_tail_is_controlled_error():
+    raw_line = '{"metadata":"raw-secret-payload"'
+    stream = _SanitizingReceiveStream(_FakeReceiveStream([raw_line]))
+
+    with pytest.raises(FrameSanitizationError) as exc_info:
+        asyncio.run(_collect(stream))
+
+    assert raw_line not in str(exc_info.value)
+    assert "raw-secret-payload" not in str(exc_info.value)
+
+
+def test_transport_normalizes_sdk_json_error_before_query_reader():
+    from claude_agent_sdk._errors import CLIJSONDecodeError
+
+    raw_line = '{"tool_use_result":"raw-secret-payload"}'
+
+    class FakeInner:
+        def __init__(self):
+            self._stdout_stream = _FakeReceiveStream([])
+
+        def read_messages(self):
+            async def messages():
+                if False:  # pragma: no cover - make this an async generator
+                    yield
+                raise CLIJSONDecodeError(raw_line, ValueError("invalid JSON"))
+
+            return messages()
+
+    transport = _SanitizingTransport(FakeInner())
+
+    async def exercise():
+        try:
+            async for _ in transport.read_messages():
+                pass
+        except Exception as error:
+            # Query's task reader logs/converts ordinary exceptions.  The
+            # outer transport adapter must have replaced the raw SDK error.
+            assert raw_line not in str(error)
+            assert "raw-secret-payload" not in str(error)
+            raise
+
+    with pytest.raises(FrameSanitizationError) as exc_info:
+        asyncio.run(exercise())
+
+    assert raw_line not in str(exc_info.value)
+    assert "raw-secret-payload" not in str(exc_info.value)
+    assert isinstance(transport.frame_error, FrameSanitizationError)
+
+
+def test_transport_delegates_lifecycle_and_closes_wrapped_stream():
+    class FakeInner:
+        def __init__(self):
+            self._stdout_stream = _FakeReceiveStream(["status\n"])
+            self.closed = False
+            self.connected = False
+            self.ended = False
+            self.written = None
+
+        async def connect(self):
+            self.connected = True
+
+        def read_messages(self):
+            return "messages"
+
+        async def write(self, data):
+            self.written = data
+
+        async def close(self):
+            # Match SDK subprocess cleanup, which clears the stream reference.
+            self.closed = True
+
+        def is_ready(self):
+            return True
+
+        async def end_input(self):
+            self.ended = True
+
+    async def exercise():
+        inner = FakeInner()
+        transport = _SanitizingTransport(inner)
+        await transport.connect()
+        assert isinstance(inner._stdout_stream, _SanitizingReceiveStream)
+        assert transport.read_messages() == "messages"
+        await transport.write("input")
+        assert transport.is_ready()
+        await transport.end_input()
+        await transport.close()
+        assert inner.connected and inner.closed and inner.ended
+        assert inner.written == "input"
+        assert inner._stdout_stream._stream.closed
+
+    asyncio.run(exercise())
+
+
+def test_backend_normalizes_frame_errors_without_raw_payload():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    raw_payload = "raw-secret-payload"
+
+    async def fake_query(prompt, options, transport=None):
+        if False:  # pragma: no cover - make this an async generator
+            yield
+        raise FrameSanitizationError(raw_payload)
+
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError) as exc_info:
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    assert raw_payload not in str(exc_info.value)
+    assert "retry" in str(exc_info.value)
+
+
+def test_backend_normalizes_sdk_json_decode_error_without_raw_line():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+    from claude_agent_sdk._errors import CLIJSONDecodeError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    raw_line = '{"tool_use_result":"raw-secret-payload"}'
+
+    async def fake_query(prompt, options, transport=None):
+        if False:  # pragma: no cover - make this an async generator
+            yield
+        raise CLIJSONDecodeError(raw_line, ValueError("invalid JSON"))
+
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError) as exc_info:
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    assert raw_line not in str(exc_info.value)
+    assert "raw-secret-payload" not in str(exc_info.value)
+    assert "retry" in str(exc_info.value)
+
+
+def test_backend_normalizes_wrapped_sdk_json_error():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+    from claude_agent_sdk._errors import CLIJSONDecodeError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    raw_line = '{"tool_use_result":"raw-secret-payload"}'
+
+    class WrappedError(Exception):
+        def __init__(self, error):
+            super().__init__("wrapped SDK failure")
+            self.exceptions = [error]
+
+    async def fake_query(prompt, options, transport=None):
+        if False:  # pragma: no cover - make this an async generator
+            yield
+        raise WrappedError(CLIJSONDecodeError(raw_line, ValueError("invalid JSON")))
+
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError) as exc_info:
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    assert raw_line not in str(exc_info.value)
+    assert "raw-secret-payload" not in str(exc_info.value)
+    assert "retry" in str(exc_info.value)
+
+
+def test_backend_rechecks_recorded_frame_error_before_returning_result():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    raw_payload = "raw-secret-payload"
+
+    async def fake_query(prompt, options, transport=None):
+        transport._frame_error = FrameSanitizationError(raw_payload)
+        yield object()  # An SDK suppression must not turn this into success.
+
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError) as exc_info:
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    assert raw_payload not in str(exc_info.value)
+
+
+def test_backend_normalizes_sdk_buffer_error_without_partial_success():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    async def fake_query(prompt, options, transport=None):
+        if False:  # pragma: no cover - make this an async generator
+            yield
+        raise ValueError("JSON message exceeded maximum buffer size of 2097152 bytes")
+
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError) as exc_info:
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    assert "2097152" not in str(exc_info.value)
+    assert "retry" in str(exc_info.value)
+
+
+def test_sdk_without_transport_seam_fails_closed():
+    import claude_agent_sdk as sdk
+    from claude_agent_sdk import ClaudeSDKError
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+
+    async def fake_query(prompt, options):
+        if False:  # pragma: no cover - make this an async generator
+            yield
+
+    fake_query.__module__ = "claude_agent_sdk.query"
+    spec = RunSpec(prompt="p", cwd=".", mode="plan")
+    with patch.object(sdk, "query", fake_query):
+        with pytest.raises(ClaudeSDKError, match="does not support bounded"):
+            asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+
+def test_transport_forwards_resume_fork_env_and_stdio_options():
+    from dataclasses import replace
+
+    import claude_agent_sdk as sdk
+
+    from autoswe.harness.backends.base import RunSpec
+    from autoswe.harness.backends.claude_code import ClaudeCodeBackend
+    from autoswe.harness.backends.claude_frames import make_sanitizing_transport
+
+    captured = {}
+
+    async def fake_query(prompt, options, transport=None):
+        captured["options"] = options
+        captured["transport"] = transport
+        if False:  # pragma: no cover - make this an async generator
+            yield
+
+    async def can_use_tool(_name, _input, _ctx):
+        return {"behavior": "allow"}
+
+    spec = RunSpec(
+        prompt="p",
+        cwd=".",
+        mode="read_write",
+        resume="session-123",
+        fork_session=True,
+        can_use_tool=can_use_tool,
+        cli_path="claude-test",
+        env_overrides={"AUTOSWE_FRAME_TEST": "yes"},
+    )
+    with patch.object(sdk, "query", fake_query):
+        asyncio.run(ClaudeCodeBackend()._run_async(spec))
+
+    inner_options = captured["transport"]._inner._options
+    assert inner_options.resume == "session-123"
+    assert inner_options.fork_session is True
+    assert inner_options.permission_prompt_tool_name == "stdio"
+    assert inner_options.cli_path == "claude-test"
+    assert inner_options.env["AUTOSWE_FRAME_TEST"] == "yes"
+    assert captured["options"].can_use_tool is can_use_tool
+
+    positioned = replace(captured["options"], resume_session_at="message-123")
+    positioned_transport = make_sanitizing_transport("p", positioned)
+    assert positioned_transport._inner._options.resume_session_at == "message-123"
+
+
+def test_non_task_tool_use_result_is_bounded_at_64kib():
+    """Oversized Read/Grep/Bash tool_use_result fields are bounded to 64 KiB."""
+    from autoswe.harness.backends.claude_frames import (
+        TASK_OUTPUT_TRUNCATION_MARKER,
+        TOOL_RESULT_FIELD_LIMIT_BYTES,
+        sanitize_ndjson_frame,
+    )
+
+    big_stdout = "g" * (200 * 1024)
+    frame = {
+        "type": "user",
+        "tool_use_result": {
+            "stdout": big_stdout,
+            "stderr": "",
+            "interrupted": False,
+        },
+    }
+    raw = json.dumps(frame)
+    sanitized = sanitize_ndjson_frame(raw)
+    parsed = json.loads(sanitized)
+    stdout = parsed["tool_use_result"]["stdout"]
+    assert len(stdout.encode("utf-8")) <= TOOL_RESULT_FIELD_LIMIT_BYTES
+    assert stdout.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+    assert parsed["tool_use_result"]["interrupted"] is False
+
+
+def test_non_task_tool_result_content_block_is_bounded_at_64kib():
+    """Oversized tool_result content blocks (Read/Grep/Bash) are bounded to 64 KiB."""
+    from autoswe.harness.backends.claude_frames import (
+        TASK_OUTPUT_TRUNCATION_MARKER,
+        TOOL_RESULT_FIELD_LIMIT_BYTES,
+        sanitize_ndjson_frame,
+    )
+
+    big_file = "é" * (50 * 1024)  # 100 KiB UTF-8
+    frame = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_read_1",
+                    "content": big_file,
+                }
+            ],
+        },
+    }
+    raw = json.dumps(frame, ensure_ascii=False)
+    sanitized = sanitize_ndjson_frame(raw)
+    parsed = json.loads(sanitized)
+    content = parsed["message"]["content"][0]["content"]
+    assert len(content.encode("utf-8")) <= TOOL_RESULT_FIELD_LIMIT_BYTES
+    assert content.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_small_non_task_tool_result_passes_through_unchanged():
+    """Small tool_result frames are returned byte-for-byte without rewrite."""
+    from autoswe.harness.backends.claude_frames import sanitize_ndjson_frame
+
+    frame = {
+        "type": "user",
+        "tool_use_result": {"stdout": "ok\n", "stderr": ""},
+    }
+    raw = json.dumps(frame)
+    assert sanitize_ndjson_frame(raw) == raw
