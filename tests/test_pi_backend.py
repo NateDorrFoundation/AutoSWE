@@ -2534,3 +2534,32 @@ def test_bound_tool_results_extension_behavior():
         check=False,
     )
     assert proc.returncode == 0, f"node failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_pi_cancelled_error_kills_and_reaps_process_tree():
+    """CancelledError kills the process tree and waits before re-raising."""
+    proc = _mock_process(stdout="", returncode=0)
+    wait_mock = AsyncMock(return_value=-15)
+    proc.wait = wait_mock
+    kill_tree_mock = AsyncMock()
+
+    async def _slow_readline():
+        await asyncio.sleep(10)
+        return b""
+
+    proc.stdout.readline = _slow_readline
+
+    async def _run():
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch.object(_pi_mod, "kill_tree", kill_tree_mock),
+        ):
+            task = asyncio.create_task(PiBackend().run(_spec()))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+    kill_tree_mock.assert_awaited_once_with(proc)
+    wait_mock.assert_awaited()

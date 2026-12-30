@@ -1316,6 +1316,11 @@ class PiBackend:
             await process.wait()
             log(f"[PI] timeout after {spec.timeout}s — killed process tree")
             raise
+        except asyncio.CancelledError:
+            await kill_tree(process)
+            await process.wait()
+            log("[PI] cancelled — killed process tree")
+            raise
 
         # Reap the process so `returncode` is set. On the Windows proactor
         # event loop, draining the pipes does not reliably mark the process

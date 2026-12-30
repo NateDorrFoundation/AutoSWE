@@ -802,7 +802,7 @@ def test_codex_run_calls_with_correct_flags(monkeypatch):
 
     cmd = _get_cmd(asyncio.run(_run()))
 
-    assert "codex" in cmd
+    assert any(Path(arg).stem.lower() == "codex" for arg in cmd[:3])
     assert "exec" in cmd
     assert "--json" in cmd
     # Without an API key, --ignore-user-config is absent (use local codex config)
@@ -2513,3 +2513,80 @@ def test_codex_live_smoke_fresh_and_resume(tmp_path):
     assert any(keyword in combined_text for keyword in ("hello", "ask", "sentence")), (
         f"Resume should carry context from first turn. Got: {resume_result.text[:200]}"
     )
+
+
+# ---------- Executable resolution & CancelledError cleanup (1.7) ----------
+
+
+def test_resolve_codex_executable_explicit_cli_path():
+    """Explicit cli_path wins over PATH lookup."""
+    path, prefix = _codex_mod._resolve_codex_executable("/opt/codex/bin/codex")
+    assert path == "/opt/codex/bin/codex"
+    assert prefix == []
+
+
+def test_resolve_codex_executable_windows_cmd_shim(monkeypatch):
+    """On native Windows a .cmd shim is invoked through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    path, prefix = _codex_mod._resolve_codex_executable(r"C:\npm\codex.cmd")
+    assert path == r"C:\npm\codex.cmd"
+    assert prefix == ["cmd", "/c"]
+
+
+def test_resolve_codex_executable_windows_bat_shim(monkeypatch):
+    """On native Windows a .bat shim is invoked through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    path, prefix = _codex_mod._resolve_codex_executable(r"C:\npm\codex.BAT")
+    assert path == r"C:\npm\codex.BAT"
+    assert prefix == ["cmd", "/c"]
+
+
+def test_resolve_codex_executable_posix_no_prefix(monkeypatch):
+    """On POSIX a .cmd-suffixed path is not routed through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "posix")
+    path, prefix = _codex_mod._resolve_codex_executable("/opt/codex/codex.cmd")
+    assert path == "/opt/codex/codex.cmd"
+    assert prefix == []
+
+
+def test_codex_probe_uses_resolved_executable(monkeypatch):
+    """_probe_output_last_message_support routes through _resolve_codex_executable."""
+    monkeypatch.setattr(_codex_mod, "_OUTPUT_LAST_MESSAGE_SUPPORTED", None)
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    monkeypatch.setattr(_codex_mod.shutil, "which", lambda _name: r"C:\npm\codex.cmd")
+    mock_run = Mock(return_value=Mock(stdout="--output-last-message", stderr=""))
+    monkeypatch.setattr(_codex_mod.subprocess, "run", mock_run)
+
+    assert _probe_output_last_message_support() is True
+    assert mock_run.call_args[0][0] == ["cmd", "/c", r"C:\npm\codex.cmd", "exec", "--help"]
+
+
+def test_codex_cancelled_error_kills_and_reaps_process_tree():
+    """CancelledError kills the process tree and waits before re-raising."""
+    backend = CodexBackend()
+    spec = RunSpec(model="gpt-5.6-terra", prompt="Fix", cwd="/tmp", mode="read_write")
+    proc = _MockProcess(stdout="", returncode=0, pid=4242)
+    wait_mock = AsyncMock(return_value=-15)
+    proc.wait = wait_mock
+    kill_tree_mock = AsyncMock()
+
+    async def _slow_readline():
+        await asyncio.sleep(10)
+        return b""
+
+    proc.stdout.readline = _slow_readline
+
+    async def _run():
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch.object(_codex_mod, "kill_tree", kill_tree_mock),
+        ):
+            task = asyncio.create_task(_run_backend(backend, spec))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+    kill_tree_mock.assert_awaited_once_with(proc)
+    wait_mock.assert_awaited()

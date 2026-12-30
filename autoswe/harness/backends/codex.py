@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -80,6 +81,21 @@ _dbg = get_debug_logger()
 _OUTPUT_LAST_MESSAGE_SUPPORTED: bool | None = None
 
 
+def _resolve_codex_executable(cli_path: str | None = None) -> tuple[str, list[str]]:
+    """Resolve the codex executable path.
+
+    Precedence: *cli_path* (explicit profile path) → ``shutil.which("codex")``
+    → bare ``"codex"``. On native Windows a ``.cmd``/``.bat`` shim is invoked
+    through ``cmd /c`` because CreateProcess cannot run shims directly.
+    """
+    path = (cli_path or "").strip()
+    if not path:
+        path = shutil.which("codex") or "codex"
+    if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
+        return path, ["cmd", "/c"]
+    return path, []
+
+
 def _probe_output_last_message_support() -> bool:
     """Detect whether the installed codex CLI supports --output-last-message.
 
@@ -96,8 +112,9 @@ def _probe_output_last_message_support() -> bool:
     if _OUTPUT_LAST_MESSAGE_SUPPORTED is not None:
         return _OUTPUT_LAST_MESSAGE_SUPPORTED
     try:
+        codex_path, prefix_args = _resolve_codex_executable()
         result = subprocess.run(
-            ["codex", "exec", "--help"],
+            [*prefix_args, codex_path, "exec", "--help"],
             capture_output=True, text=True, timeout=10,
         )
         # Help text is emitted on stdout; some CLIs also echo to stderr.
@@ -586,7 +603,8 @@ class CodexBackend:
         bypass = _bypass_approvals(harness_cfg)
 
         # Build the command
-        cmd: list[str] = ["codex", "exec"]
+        codex_path, prefix_args = _resolve_codex_executable(spec.cli_path)
+        cmd: list[str] = [*prefix_args, codex_path, "exec"]
 
         # --- Resume mode has a different flag set than exec ---
         # Verified against `codex exec resume --help`:
@@ -834,6 +852,11 @@ class CodexBackend:
             await kill_tree(process)
             await process.wait()
             log(f"[CODEX] timeout after {spec.timeout}s — killed process tree")
+            raise
+        except asyncio.CancelledError:
+            await kill_tree(process)
+            await process.wait()
+            log("[CODEX] cancelled — killed process tree")
             raise
 
         # Reap the process so `returncode` is set. On the Windows proactor
