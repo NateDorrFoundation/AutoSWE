@@ -16,10 +16,28 @@ standard Basic-PAT header.
 """
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from urllib import request
 
 from autoswe.attachments import downloads
+
+_DEFAULT_AZURE_HOST_ALLOWLIST = frozenset({
+    "dev.azure.com",
+    ".dev.azure.com",
+    ".visualstudio.com",
+    ".azure.com",
+})
+
+
+def build_azure_allowed_hosts(extra_hosts: Iterable[str] | None = None) -> frozenset[str]:
+    """Return the default Azure host allowlist unioned with *extra_hosts*."""
+    extras = {
+        h.strip().lower().rstrip(".")
+        for h in (extra_hosts or ())
+        if h and h.strip()
+    }
+    return _DEFAULT_AZURE_HOST_ALLOWLIST | frozenset(extras)
 
 
 @dataclass
@@ -61,17 +79,33 @@ def download_azure_attachment(
     *,
     max_bytes: int,
     opener: request.OpenerDirector | None = None,
+    allowed_hosts: Collection[str] | None = None,
 ) -> bytes:
     """GET one Azure attachment with the standard Basic-PAT header.
+
+    Validates *url* against the Azure host allowlist and SSRF checks before
+    constructing the Authorization header so a rejected URL never receives
+    or triggers encoding of the PAT.
 
     Raises :class:`downloads.DownloadError` on any failure.
     """
     import base64
 
+    hosts = (
+        frozenset(allowed_hosts)
+        if allowed_hosts is not None
+        else _DEFAULT_AZURE_HOST_ALLOWLIST
+    )
+    downloads._validate_target(
+        url,
+        allowed_hosts=hosts,
+        check_dns=opener is None,
+    )
     auth = base64.b64encode((":" + pat).encode()).decode()
     return downloads.download_bytes(
         url,
         max_bytes=max_bytes,
         headers={"Authorization": f"Basic {auth}"},
         opener=opener,
+        allowed_hosts=hosts,
     )

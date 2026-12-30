@@ -9,10 +9,13 @@ fallback) from anything else.
 """
 from __future__ import annotations
 
+import ipaddress
+import socket
+from collections.abc import Collection
 from dataclasses import dataclass
 from urllib import error as url_error
 from urllib import request
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 _DOWNLOAD_TIMEOUT_SEC = 60.0
 _CHUNK = 64 * 1024
@@ -23,8 +26,10 @@ class DownloadError(Exception):
     """A failed attachment download.
 
     ``code`` is one of ``"http_<status>"``, ``"too_large"``,
-    ``"bad_scheme"`` (non-http(s) URL rejected by the scheme allowlist), or
-    ``"transport"`` (network failure / timeout / malformed-response error).
+    ``"bad_scheme"`` (non-https URL rejected by the scheme allowlist),
+    ``"blocked_host"`` (disallowed host, internal hostname, or
+    private/loopback/link-local/metadata IP), or ``"transport"``
+    (network failure / timeout / malformed-response error).
     """
 
     url: str
@@ -52,35 +57,157 @@ def _safe_url(url: str) -> str:
     return (url or "").split("?", 1)[0]
 
 
-_ALLOWED_SCHEMES = ("http", "https")
+_ALLOWED_SCHEMES = ("https",)
+_BLOCKED_HOSTNAMES = frozenset({"localhost", "metadata.google.internal"})
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 
 
-def _bad_scheme_target(newurl: str) -> str | None:
-    """Return the offending scheme when a *redirect target* is not
-    http/https, else ``None``. An empty scheme (relative ``Location``)
-    resolves against the http(s) base and is fine."""
-    scheme = urlsplit(str(newurl).strip()).scheme.lower()
-    if scheme and scheme not in _ALLOWED_SCHEMES:
-        return scheme
-    return None
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True for private, loopback, link-local, multicast, reserved,
+    unspecified, or IPv4-mapped IPv6 addresses wrapping any of those."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_blocked_ip(ip.ipv4_mapped)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _is_host_allowed(host: str, allowed_hosts: Collection[str] | None) -> bool:
+    """Check *host* against an optional allowlist.
+
+    Entries are normalized lowercase without a trailing dot. When
+    *allowed_hosts* is ``None``, any host is allowed (subject to scheme and
+    IP/hostname SSRF checks). A dot-prefixed entry (e.g.
+    ``".visualstudio.com"``) matches subdomains only, not lookalikes like
+    ``"evilvisualstudio.com"``.
+    """
+    if allowed_hosts is None:
+        return True
+    norm_host = (host or "").lower().rstrip(".")
+    for entry in allowed_hosts:
+        norm_entry = (entry or "").lower().rstrip(".")
+        if not norm_entry:
+            continue
+        if norm_entry.startswith("."):
+            if norm_host.endswith(norm_entry):
+                return True
+        elif norm_host == norm_entry:
+            return True
+    return False
+
+
+def _check_resolved_ips(host: str, port: int, url: str) -> None:
+    """Resolve *host* via DNS and reject if any address is blocked."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise DownloadError(url, "transport", str(e)) from e
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip):
+            raise DownloadError(
+                url,
+                "blocked_host",
+                f"host {host!r} resolved to blocked IP {ip}",
+            )
+
+
+def _validate_target(
+    url: str,
+    *,
+    allowed_hosts: Collection[str] | None = None,
+    check_dns: bool = True,
+) -> None:
+    """Validate that *url* is an allowed HTTPS target with no SSRF IP."""
+    parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise DownloadError(
+            url,
+            "bad_scheme",
+            f"scheme {scheme!r} not allowed (https only)",
+        )
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise DownloadError(url, "blocked_host", "missing hostname")
+    if host in _BLOCKED_HOSTNAMES or host.endswith(".localhost"):
+        raise DownloadError(url, "blocked_host", f"host {host!r} is blocked")
+
+    ip_literal = host.strip("[]").split("%", 1)[0]
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        ip = ipaddress.ip_address(ip_literal)
+    except ValueError:
+        ip = None
+    if ip is not None and _is_blocked_ip(ip):
+        raise DownloadError(url, "blocked_host", f"IP {ip} is blocked")
+
+    if not _is_host_allowed(host, allowed_hosts):
+        raise DownloadError(url, "blocked_host", f"host {host!r} is not allowed")
+
+    if check_dns and ip is None:
+        try:
+            port = parsed.port or 443
+        except ValueError as e:
+            raise DownloadError(url, "blocked_host", f"invalid port: {e}") from e
+        _check_resolved_ips(host, port, url)
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    """Return the normalized ``(scheme, host, port)`` origin tuple."""
+    parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+        else:
+            port = 0
+    return (scheme, host, port)
 
 
 class _SchemeSafeRedirectHandler(request.HTTPRedirectHandler):
-    """Follows redirects only to http/https targets.
+    """Follows redirects only to allowed HTTPS targets and strips credentials
+    across cross-origin hops.
 
     urllib's stock handler would let a ``Location: file:///etc/passwd`` hop
-    read a LOCAL file through this sink. The check lives in ``http_error_302``
-    (the single dispatch entry the 301/302/303/307/308 aliases share), not in
-    ``redirect_request``, because CPython ≥3.10.12 pre-checks the target there
-    and raises its own ``HTTPError`` (surfacing here as ``http_302``, not
-    ``bad_scheme``) while still allowing ``ftp://`` targets through to
-    ``redirect_request``. Overriding the dispatch entry keeps the sink's
-    ``bad_scheme`` contract deterministic across versions.
+    read a LOCAL file through this sink. The validation lives in
+    ``http_error_302`` (the single dispatch entry the 301/302/303/307/308
+    aliases share), not in ``redirect_request``, because CPython ≥3.10.12
+    pre-checks the target there and raises its own ``HTTPError`` (surfacing
+    here as ``http_302``, not ``bad_scheme``) while still allowing ``ftp://``
+    targets through to ``redirect_request``. Overriding the dispatch entry
+    keeps the sink's error contract deterministic across versions.
 
     A raised :class:`DownloadError` propagates out of ``OpenerDirector.open``
     (urllib only swallows ``HTTPError`` in this path), so callers see exactly
     the same failure shape as the initial-URL guard.
     """
+
+    def __init__(
+        self,
+        *,
+        allowed_hosts: Collection[str] | None = None,
+        check_dns: bool = True,
+    ) -> None:
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
+        self._check_dns = check_dns
 
     def http_error_302(self, req, fp, code, msg, headers):
         target = None
@@ -89,13 +216,25 @@ class _SchemeSafeRedirectHandler(request.HTTPRedirectHandler):
         elif "uri" in headers:
             target = headers["uri"]
         if target:
-            bad = _bad_scheme_target(target)
-            if bad is not None:
-                raise DownloadError(
-                    req.full_url, "bad_scheme",
-                    f"redirect target scheme {bad!r} not allowed (http/https only)",
+            target_url = urljoin(req.full_url, str(target).strip())
+            try:
+                _validate_target(
+                    target_url,
+                    allowed_hosts=self._allowed_hosts,
+                    check_dns=self._check_dns,
                 )
+            except DownloadError as e:
+                raise DownloadError(req.full_url, e.code, e.message) from e
         return super().http_error_302(req, fp, code, msg, headers)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and _origin(req.full_url) != _origin(newurl):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in _CROSS_ORIGIN_STRIP_HEADERS:
+                        del hdr_map[key]
+        return new_req
 
 
 # Every redirect code the base class dispatches must go through the hardened
@@ -109,16 +248,22 @@ for _code in (301, 303, 307, 308):
         )
 
 
-def _build_opener() -> request.OpenerDirector:
-    """Opener that follows redirects (http/https targets only) but sends no
-    cookies (fresh per call).
+def _build_opener(
+    *,
+    allowed_hosts: Collection[str] | None = None,
+    check_dns: bool = True,
+) -> request.OpenerDirector:
+    """Opener that follows redirects (allowed HTTPS targets only, stripping
+    credentials on cross-origin hops) and sends no cookies (fresh per call).
 
     Passing a *subclass instance* of ``HTTPRedirectHandler`` makes
     ``build_opener`` skip the stock redirect handler entirely (it removes any
     default whose class the passed instance is an instance of), so the scheme
     check cannot be shadowed by a second handler in the dispatch chain.
     """
-    return request.build_opener(_SchemeSafeRedirectHandler())
+    return request.build_opener(
+        _SchemeSafeRedirectHandler(allowed_hosts=allowed_hosts, check_dns=check_dns)
+    )
 
 
 def download_bytes(
@@ -127,6 +272,7 @@ def download_bytes(
     max_bytes: int,
     headers: dict[str, str] | None = None,
     opener: request.OpenerDirector | None = None,
+    allowed_hosts: Collection[str] | None = None,
 ) -> bytes:
     """GET *url* following redirects, returning at most *max_bytes*.
 
@@ -134,21 +280,13 @@ def download_bytes(
     is enforced while streaming so a file larger than *max_bytes* never
     occupies more than one chunk of memory and nothing is returned.
 
-    This is the single download sink, so the scheme allowlist lives here —
-    for the initial URL *and*, via :func:`_build_opener`, for every redirect
-    target: any URL — including Azure ``relations[]`` URLs handed over
-    verbatim — must stay ``http``/``https`` end to end (urllib's default
-    opener carries a ``file://`` handler; a crafted relation or a crafted
-    ``Location:`` hop would otherwise read a local file into the temp dir
-    and advertise it in the manifest).
+    This is the single download sink, so the HTTPS scheme allowlist, SSRF
+    IP/hostname checks, and optional host allowlist live here — for the
+    initial URL *and*, via :func:`_build_opener`, for every redirect target.
     """
-    scheme = urlsplit(url or "").scheme.lower()
-    if scheme not in _ALLOWED_SCHEMES:
-        raise DownloadError(
-            url, "bad_scheme",
-            f"scheme {scheme!r} not allowed (http/https only)",
-        )
-    opener = opener or _build_opener()
+    check_dns = opener is None
+    _validate_target(url, allowed_hosts=allowed_hosts, check_dns=check_dns)
+    opener = opener or _build_opener(allowed_hosts=allowed_hosts, check_dns=check_dns)
     req = request.Request(url, headers=headers or {}, method="GET")
     try:
         with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SEC) as resp:

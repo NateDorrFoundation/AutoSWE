@@ -310,11 +310,15 @@ class TestDownloads:
             return Resp()
 
         monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
+        monkeypatch.setattr(
             urllib.request.OpenerDirector, "open",
             lambda self, req, timeout=None: fake_open(req, timeout),
         )
         with pytest.raises(downloads.DownloadError) as exc:
-            downloads.download_bytes("http://x/a", max_bytes=max_bytes)
+            downloads.download_bytes("https://x/a", max_bytes=max_bytes)
         assert exc.value.code == "too_large"
 
     def test_download_http_error_404(self, monkeypatch):
@@ -323,14 +327,18 @@ class TestDownloads:
         from autoswe.attachments import downloads
 
         def fake_open(req, timeout):
-            raise url_error.HTTPError("http://x/a", 404, "Not Found", {}, io.BytesIO(b""))
+            raise url_error.HTTPError("https://x/a", 404, "Not Found", {}, io.BytesIO(b""))
 
+        monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
         monkeypatch.setattr(
             urllib.request.OpenerDirector, "open",
             lambda self, req, timeout=None: fake_open(req, timeout),
         )
         with pytest.raises(downloads.DownloadError) as exc:
-            downloads.download_bytes("http://x/a", max_bytes=100)
+            downloads.download_bytes("https://x/a", max_bytes=100)
         assert exc.value.code == "http_404"
 
     def test_download_rejects_non_http_scheme(self):
@@ -429,6 +437,10 @@ class TestDownloads:
             return Resp302(req.full_url)
 
         monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
+        monkeypatch.setattr(
             downloads.request.HTTPSHandler, "https_open", fake_open,
         )
 
@@ -503,11 +515,166 @@ class TestDownloads:
             return Resp200(req.full_url)
 
         monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
+        monkeypatch.setattr(
             downloads.request.HTTPSHandler, "https_open", fake_open,
         )
 
         assert downloads.download_bytes("https://x.example/a", max_bytes=100) == payload
         assert opened == ["https://x.example/a", "https://cdn.example/x.png"]
+
+    def test_download_rejects_http_scheme_direct_and_redirect(self, monkeypatch):
+        from autoswe.attachments import downloads
+
+        class ExplodingOpener:
+            def open(self, req, timeout=None):
+                raise AssertionError("opener must not be called for http://")
+
+        with pytest.raises(downloads.DownloadError) as exc:
+            downloads.download_bytes("http://example.com/a", max_bytes=10, opener=ExplodingOpener())
+        assert exc.value.code == "bad_scheme"
+
+        class Resp302:
+            code = 302
+            msg = "Found"
+            headers = {"location": "http://example.com/downgraded"}
+
+            def info(self):
+                return self.headers
+
+            def read(self, _n=-1):
+                return b""
+
+            def close(self):
+                pass
+
+            def getcode(self):
+                return self.code
+
+        monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
+        monkeypatch.setattr(
+            downloads.request.HTTPSHandler, "https_open", lambda self, req: Resp302(),
+        )
+        with pytest.raises(downloads.DownloadError) as exc:
+            downloads.download_bytes("https://x.example/a", max_bytes=100)
+        assert exc.value.code == "bad_scheme"
+        assert exc.value.url == "https://x.example/a"
+
+    @pytest.mark.parametrize("url", [
+        "https://127.0.0.1/secret",
+        "https://10.0.0.1/secret",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/secret",
+        "https://[::ffff:127.0.0.1]/secret",
+        "https://localhost/secret",
+        "https://sub.localhost/secret",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ])
+    def test_download_blocks_literal_ssrf_targets(self, url):
+        from autoswe.attachments import downloads
+
+        class ExplodingOpener:
+            def open(self, req, timeout=None):
+                raise AssertionError(f"opener must not be called for {url}")
+
+        with pytest.raises(downloads.DownloadError) as exc:
+            downloads.download_bytes(url, max_bytes=10, opener=ExplodingOpener())
+        assert exc.value.code == "blocked_host"
+
+    def test_download_blocks_dns_resolving_to_private_ip(self, monkeypatch):
+        from autoswe.attachments import downloads
+
+        # Initial URL resolves to loopback
+        monkeypatch.setattr(
+            downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("127.0.0.1", port))],
+        )
+        with pytest.raises(downloads.DownloadError) as exc:
+            downloads.download_bytes("https://rebind.example/a", max_bytes=100)
+        assert exc.value.code == "blocked_host"
+
+        # Redirect target resolves to metadata IP
+        class Resp302:
+            code = 302
+            msg = "Found"
+            headers = {"location": "https://meta.example/latest"}
+
+            def info(self):
+                return self.headers
+
+            def read(self, _n=-1):
+                return b""
+
+            def close(self):
+                pass
+
+            def getcode(self):
+                return self.code
+
+        def fake_getaddrinfo(host, port, type=0):
+            if host == "meta.example":
+                return [(2, 1, 6, "", ("169.254.169.254", port))]
+            return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+        monkeypatch.setattr(downloads.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(
+            downloads.request.HTTPSHandler, "https_open", lambda self, req: Resp302(),
+        )
+        with pytest.raises(downloads.DownloadError) as exc:
+            downloads.download_bytes("https://x.example/a", max_bytes=100)
+        assert exc.value.code == "blocked_host"
+        assert exc.value.url == "https://x.example/a"
+
+    def test_download_allowed_hosts_matching(self):
+        from autoswe.attachments import downloads
+
+        allow = frozenset({"dev.azure.com", ".visualstudio.com"})
+        assert downloads._is_host_allowed("dev.azure.com", allow)
+        assert downloads._is_host_allowed("DEV.AZURE.COM.", allow)
+        assert downloads._is_host_allowed("myorg.visualstudio.com", allow)
+        assert not downloads._is_host_allowed("evilvisualstudio.com", allow)
+        assert not downloads._is_host_allowed("evil.example", allow)
+        assert downloads._is_host_allowed("anything.example", None)
+
+    def test_redirect_strips_credentials_cross_origin_only(self):
+        from autoswe.attachments import downloads
+
+        handler = downloads._SchemeSafeRedirectHandler()
+        orig = urllib.request.Request(
+            "https://dev.azure.com/org/proj/a",
+            headers={
+                "Authorization": "Basic secret",
+                "Proxy-Authorization": "Basic proxy",
+                "Cookie": "sid=123",
+                "Accept": "*/*",
+            },
+        )
+        orig.add_unredirected_header("Authorization", "Basic secret-unred")
+        orig.add_unredirected_header("Cookie", "sid=456")
+
+        # Cross-origin strips sensitive headers from both maps
+        cross = handler.redirect_request(
+            orig, io.BytesIO(b""), 302, "Found", {}, "https://cdn.example/file",
+        )
+        assert cross is not None
+        for hdr_map in (cross.headers, cross.unredirected_hdrs):
+            lower_keys = {k.lower() for k in hdr_map}
+            assert "authorization" not in lower_keys
+            assert "proxy-authorization" not in lower_keys
+            assert "cookie" not in lower_keys
+        assert cross.get_header("Accept") == "*/*"
+
+        # Same-origin preserves Authorization
+        same = handler.redirect_request(
+            orig, io.BytesIO(b""), 302, "Found", {}, "https://dev.azure.com/org/proj/b",
+        )
+        assert same is not None
+        assert same.get_header("Authorization") == "Basic secret"
 
 
 # ============================================================================
@@ -873,15 +1040,52 @@ class TestAzure:
 
         captured = {}
 
-        def fake_download(url, *, max_bytes, headers=None, opener=None):
+        def fake_download(url, *, max_bytes, headers=None, opener=None, allowed_hosts=None):
             captured.update(headers or {})
             return b"bytestuff"
 
+        monkeypatch.setattr(
+            az.downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
         monkeypatch.setattr(az.downloads, "download_bytes", fake_download)
-        data = az.download_azure_attachment("https://x/a", "mypat", max_bytes=100)
+        data = az.download_azure_attachment(
+            "https://dev.azure.com/org/proj/_apis/wit/attachments/aaa", "mypat", max_bytes=100,
+        )
         assert data == b"bytestuff"
         expected = "Basic " + base64.b64encode(b":mypat").decode()
         assert captured["Authorization"] == expected
+
+    def test_download_azure_rejects_non_azure_and_http_urls(self):
+        from autoswe.attachments import azure as az
+        from autoswe.attachments import downloads
+
+        class ExplodingOpener:
+            def open(self, req, timeout=None):
+                raise AssertionError("opener must not be called for rejected URL")
+
+        with pytest.raises(downloads.DownloadError) as exc:
+            az.download_azure_attachment(
+                "https://evil.example/steal", "mypat", max_bytes=100, opener=ExplodingOpener(),
+            )
+        assert exc.value.code == "blocked_host"
+
+        with pytest.raises(downloads.DownloadError) as exc:
+            az.download_azure_attachment(
+                "https://evilvisualstudio.com/steal", "mypat", max_bytes=100, opener=ExplodingOpener(),
+            )
+        assert exc.value.code == "blocked_host"
+
+        with pytest.raises(downloads.DownloadError) as exc:
+            az.download_azure_attachment(
+                "http://dev.azure.com/org/proj/_apis/wit/attachments/aaa",
+                "mypat", max_bytes=100, opener=ExplodingOpener(),
+            )
+        assert exc.value.code == "bad_scheme"
+
+        hosts = az.build_azure_allowed_hosts(["ADO.Internal.Example."])
+        assert "dev.azure.com" in hosts
+        assert "ado.internal.example" in hosts
 
 
 # ============================================================================
@@ -1222,9 +1426,14 @@ class TestIngestAzure:
         from autoswe.attachments import ingest
 
         csv = b"id,name\n1,foo\n"
+        monkeypatch.setattr(
+            az.downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
         monkeypatch.setattr(az.downloads, "download_bytes", lambda url, **k: csv)
 
-        refs = [{"url": "https://x/aaa", "name": None, "resource_size": 14}]
+        refs = [{"url": "https://dev.azure.com/o/p/_apis/wit/attachments/aaa",
+                 "name": None, "resource_size": 14}]
         set_ = ingest.ingest_task_attachments(
             _StubTracker(refs=refs), 1, "", [],
             {"ATTACHMENTS_ENABLED": True},
@@ -1354,7 +1563,7 @@ class TestIngestAzure:
 
         refs = [
             {"url": "file:///etc/passwd", "name": "passwd.csv"},
-            {"url": "https://x/aaa", "name": "data.csv"},
+            {"url": "https://dev.azure.com/org/proj/_apis/wit/attachments/aaa", "name": "data.csv"},
         ]
         set_ = ingest.ingest_task_attachments(
             _StubTracker(refs=refs), 1, "", [],
@@ -1808,6 +2017,10 @@ class TestDispatchAttachmentLifecycle:
         from autoswe.attachments import azure as az
 
         csv = b"a,b\n1,2\n"
+        monkeypatch.setattr(
+            az.downloads.socket, "getaddrinfo",
+            lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
         monkeypatch.setattr(az.downloads, "download_bytes",
                             lambda url, **k: csv)
 
@@ -1816,8 +2029,8 @@ class TestDispatchAttachmentLifecycle:
                 raise AssertionError("Azure should not fall back to fetch_comments")
 
             def list_workitem_attachments(self, issue_number):
-                return [{"url": "https://x/att", "name": "data.csv",
-                         "resource_size": 7}]
+                return [{"url": "https://dev.azure.com/o/p/_apis/wit/attachments/att",
+                         "name": "data.csv", "resource_size": 7}]
 
         tracker = _Tracker()
         result = loop_mod._ingest_task_attachments(
