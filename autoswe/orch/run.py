@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from autoswe.core.config import resolve_harness
 from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness import coder, planner
+from autoswe.harness.review_base import resolve_review_diff_base
 from autoswe.harness.runner import HandlerResult, backend_has_capability
 from autoswe.orch.types import Action, World
 from autoswe.tracking.labels import COMPLETED_STATUSES
@@ -462,6 +463,7 @@ def _sync_before_dispatch(
     phase: str,
     branch_for_create: str,
     resolve_conflicts: bool = True,
+    sync_base: str | None = None,
 ) -> tuple:  # type: ignore[type-arg]
     """Ensure worktree, sync branch, resolve conflicts — shared prologue.
 
@@ -479,8 +481,10 @@ def _sync_before_dispatch(
     # The work branch was forked from plan_branch when /plan --branch <b> was
     # given, so pre-dispatch syncs must merge origin/plan_branch — never
     # origin/<repo default> — or every dispatch pollutes the branch with
-    # unrelated default-branch history (issue #187).
-    sync_base = task.get("plan_branch") or base_branch
+    # unrelated default-branch history (issue #187).  Review passes an explicit
+    # resolved base when plan_branch is the work branch itself (#354).
+    if sync_base is None:
+        sync_base = task.get("plan_branch") or base_branch
     token = task["_token"]
 
     wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
@@ -590,11 +594,10 @@ def _run_review_with_sync(
     progress_callback: Callable[[str], None] | None,
 ) -> HandlerResult:
     """Pre-dispatch sync before /review, then run the review handler."""
-    base_branch = task.get("base_branch", "main")
-    plan_branch = task.get("plan_branch") or base_branch
+    review_base = resolve_review_diff_base(task, repo_cfg)
     wt, err = _sync_before_dispatch(
         task, repo_cfg, cfg, progress_callback,
-        phase="review", branch_for_create=plan_branch,
+        phase="review", branch_for_create=review_base, sync_base=review_base,
     )
     if err is not None:
         return err

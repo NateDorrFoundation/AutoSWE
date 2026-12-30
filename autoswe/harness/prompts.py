@@ -10,6 +10,7 @@ from autoswe.core.config import (
     REVIEW_PROMPT_FILE,
 )
 from autoswe.core.logging_utils import get_debug_logger
+from autoswe.harness.review_base import resolve_review_diff_base
 from autoswe.providers.base import NormalizedComment
 
 dbg = get_debug_logger()
@@ -516,9 +517,9 @@ def build_review_prompt(
 
     owner, repo = task["owner"], task["repo"]
     issue_num = task["issue_number"]
-    # Same base the diff was computed against: the --branch base when pinned
-    # (issue #187), else the repo default.
-    base_branch = task.get("plan_branch") or task.get("base_branch", "main")
+    # Use the same effective base as the reviewer: a generated work branch
+    # cannot be its own diff base, while a genuine pinned branch is preserved.
+    base_branch = resolve_review_diff_base(task, repo_cfg)
     branch = get_vcs(
         {"owner": owner, "repo": repo,
          "provider": (repo_cfg or {}).get("provider", "github")}

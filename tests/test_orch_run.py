@@ -1457,6 +1457,40 @@ def test_run_review_with_sync_uses_plan_branch():
     # 4th positional arg to create_worktree is base_branch (branch_for_create)
     create_args = mock_create.call_args[0]
     assert create_args[3] == "codex"  # branch_for_create == plan_branch
+    assert mock_sync.call_args[0][4] == "codex"  # sync_base == plan_branch
+
+
+def test_run_review_with_sync_ignores_self_plan_branch():
+    """A self-valued plan_branch must not drive review creation or sync."""
+    task = _make_review_task(plan_branch="autoswe/issue-42", base_branch="master")
+    repo_cfg = {"provider": "github"}
+    cfg = {}
+
+    mock_wt = MagicMock(spec=Path)
+    mock_wt.exists.return_value = False
+
+    with (
+        patch("autoswe.orch.run.worktree_mod.worktree_path", return_value=mock_wt),
+        patch("autoswe.orch.run.worktree_mod.create_worktree", return_value=mock_wt) as mock_create,
+        patch("autoswe.orch.run.worktree_mod.sync_branch") as mock_sync,
+        patch("autoswe.harness.reviewer.run_review") as mock_review,
+    ):
+        mock_sync.return_value = {
+            "synced": True,
+            "branch": "autoswe/issue-42",
+            "commit_sha": "abc123",
+            "changed": False,
+            "ahead": 0,
+        }
+        mock_review.return_value = HandlerResult("REVIEW_READY\tLGTM")
+
+        hr = _run_review_with_sync(task, None, repo_cfg, cfg, None)
+
+    assert hr.done_content.startswith("REVIEW_READY")
+    mock_create.assert_called_once()
+    create_args = mock_create.call_args[0]
+    assert create_args[3] == "master"
+    assert mock_sync.call_args[0][4] == "master"
 
 
 def test_run_review_with_sync_falls_back_to_base_branch():
