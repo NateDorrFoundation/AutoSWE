@@ -19,6 +19,7 @@ from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness import runner
 from autoswe.harness.ask_user_question import make_can_use_tool
 from autoswe.harness.prompts import _find_plan_in_comments, _output_format_note, build_review_prompt
+from autoswe.harness.review_base import resolve_review_diff_base
 from autoswe.harness.runner import HandlerResult
 from autoswe.harness.schemas import REVIEW_SCHEMA, output_format_for
 from autoswe.providers.factory import get_tracker
@@ -110,7 +111,7 @@ def run_review(
 
     Steps:
       1. Ensure worktree on autoswe/issue-{N} (or use pre-synced ``wt``)
-      2. Compute git diff (base_branch..HEAD, stat + full)
+      2. Compute git diff (origin/<review-base>...HEAD, stat + full)
       3. Extract plan text from issue comments
       4. Build review prompt (issue + plan + diff)
       5. Run Claude SDK fresh session, read-only
@@ -121,11 +122,11 @@ def run_review(
     """
     owner, repo, issue_num = task["owner"], task["repo"], task["issue_number"]
     base_branch = task.get("base_branch", "main")
-    # The branch this task's work was forked from: plan_branch when the user
-    # pinned /plan --branch <b>, else the repo default. The review diff must
-    # be against that base — diffing origin/<default> would surface the
-    # default↔plan_branch divergence and burn agent context (issue #187).
-    diff_base = task.get("plan_branch") or base_branch
+    # A plan_branch equal to the generated work branch is not a fork base:
+    # its remote-tracking ref normally matches HEAD, so the diff can be empty
+    # and cannot show changes relative to the configured base (#354).  Genuine
+    # pinned branches such as docs remain the review base (#188).
+    diff_base = resolve_review_diff_base(task, repo_cfg)
     token = task["_token"]
     provider = repo_cfg.get("provider", "github")
 
