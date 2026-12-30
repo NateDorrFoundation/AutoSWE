@@ -281,12 +281,10 @@ def _run_sync(
     owner, repo, issue_num = task["owner"], task["repo"], task["issue_number"]
     provider = repo_cfg.get("provider", "github")
     base_branch = task.get("base_branch", "main")
-    # Sync target: the branch this task's work was actually forked from.
-    # With /plan --branch <b> that's <b> (plan_branch), not the repo default —
-    # merging origin/<default> would pollute the branch and bloat every
-    # subsequent diff (issue #187). Falls back to the repo default when no
-    # explicit base was given.
-    sync_base = task.get("plan_branch") or base_branch
+    # Genuine pinned branches remain the upstream (issue #187). A pin equal to
+    # the generated work branch is not a fork base; use the configured base
+    # instead, matching review pre-sync (#354).
+    sync_base = resolve_review_diff_base(task, repo_cfg)
     token = task["_token"]
     wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
     if not wt.exists():
@@ -346,6 +344,7 @@ def _run_sync(
                 progress_callback(f"Merge conflict in {len(files)} file(s) — invoking Claude to resolve...")
             hr = coder.resolve_sync_conflicts(
                 task, files, repo_cfg=repo_cfg, cfg=cfg, progress_callback=progress_callback,
+                sync_base=sync_base,
             )
             return _to_dispatch(hr, task)
         else:

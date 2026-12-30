@@ -421,6 +421,100 @@ def test_sync_falls_back_to_base_branch_without_plan_branch(tmp_path, monkeypatc
     assert sync_args == ["master"]
 
 
+def test_run_sync_ignores_work_branch_plan_branch(tmp_path, monkeypatch):
+    """A self-valued plan_branch must not become the bare-sync upstream."""
+    from autoswe.orch.run import _run_sync
+    from autoswe.vcs import worktree as worktree_mod
+
+    wt_dir = tmp_path / "wt"
+    monkeypatch.setattr(
+        worktree_mod, "worktree_path",
+        lambda o, r, n, c, p="github": wt_dir,
+    )
+    create_bases = []
+
+    def fake_create(owner, repo, issue_num, base_branch, token, cfg, provider, **kwargs):
+        create_bases.append(base_branch)
+        wt_dir.mkdir()
+        return wt_dir
+
+    monkeypatch.setattr(worktree_mod, "create_worktree", fake_create)
+    sync_args = []
+    monkeypatch.setattr(
+        worktree_mod, "sync_branch",
+        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+            "synced": True, "conflict": False, "branch": "autoswe/issue-1",
+            "ahead": 2, "commit_sha": "abc1234", "changed": True,
+        },
+    )
+    task = {
+        "id": "gh:o_r_1",
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 1,
+        "_token": "fake",
+        "base_branch": "master",
+        "plan_branch": "autoswe/issue-1",
+    }
+    progress_calls = []
+
+    result = _run_sync(task, {"provider": "github"}, {}, progress_calls.append)
+
+    assert create_bases == ["master"]
+    assert sync_args == ["master"]
+    assert result.done_content.startswith("DONE_SUMMARY")
+    assert "origin/master" in result.done_content
+    assert "origin/autoswe/issue-1" not in result.done_content
+    assert any("origin/master" in call for call in progress_calls)
+    assert all("origin/autoswe/issue-1" not in call for call in progress_calls)
+
+
+def test_run_sync_conflict_passes_resolved_base_to_resolver(tmp_path, monkeypatch):
+    """Conflict resolution must use the same upstream as the mechanical sync."""
+    from autoswe.harness.runner import HandlerResult
+    from autoswe.orch.run import _run_sync
+    from autoswe.vcs import worktree as worktree_mod
+
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+    monkeypatch.setattr(
+        worktree_mod, "worktree_path",
+        lambda o, r, n, c, p="github": wt_dir,
+    )
+    sync_args = []
+    monkeypatch.setattr(
+        worktree_mod, "sync_branch",
+        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+            "synced": False, "conflict": True, "branch": "autoswe/issue-1",
+            "ahead": 0, "conflict_files": ["src/main.py"],
+            "error": "merge conflict",
+        },
+    )
+    resolver_kwargs = []
+
+    def fake_resolve(task, files, **kwargs):
+        resolver_kwargs.append(kwargs)
+        return HandlerResult("DONE_SUMMARY\tResolved\tabc1234")
+
+    import autoswe.harness.coder as coder_mod
+    monkeypatch.setattr(coder_mod, "resolve_sync_conflicts", fake_resolve)
+    task = {
+        "id": "gh:o_r_1",
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 1,
+        "_token": "fake",
+        "base_branch": "master",
+        "plan_branch": "autoswe/issue-1",
+    }
+
+    result = _run_sync(task, {"provider": "github"}, {}, None)
+
+    assert result.done_content.startswith("DONE_SUMMARY")
+    assert sync_args == ["master"]
+    assert resolver_kwargs[0]["sync_base"] == "master"
+
+
 def test_run_fix_pre_dispatch_sync_uses_plan_branch(tmp_path, monkeypatch):
     """Pre-fix sync on a --branch docs task must merge origin/docs, not
     origin/master — otherwise every /fix pollutes the work branch with

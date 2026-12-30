@@ -75,7 +75,7 @@ MCP-dependent behavior (plan/question posting) is gated on `runner.backend_has_c
 
 - **Why:** a task branch falls behind its base over time; `/sync` brings it forward. Most of the operation is mechanical git — the *only* part that needs Claude is resolving merge conflicts, which is also the part you'd least want to do by hand.
 - **No Claude invocation unless there are conflicts.**
-- **Flow:** `worktree_mod.sync_branch()` merges `origin/{base_branch}` into the feature branch (strategy controlled by `cfg.SYNC_STRATEGY`).
+- **Flow:** `worktree_mod.sync_branch()` merges `origin/{resolved-sync-base}` into the feature branch (strategy controlled by `cfg.SYNC_STRATEGY`). A genuine pinned `plan_branch` remains the upstream; a `plan_branch` equal to the generated `autoswe/issue-N` work branch falls back to `base_branch` (#354), and conflict resolution receives that same resolved ref.
   - Clean merge → `"DONE_SUMMARY\t...\tsha"`.
   - Merge conflicts → `coder.resolve_sync_conflicts()` runs Claude with `bypassPermissions` on the existing conflicted worktree, seeded with a focused conflict-resolution prompt (includes plan text if available, conflict file list, and instructions to resolve markers + `git add -A && git commit --no-edit`). After Claude resolves, the handler pushes the merge commit and returns `"DONE_SUMMARY\t...\tsha"`.
   - Rebase conflicts → returns `"FAILED: rebase conflict in ..."` (rebase conflict resolution is deferred).
