@@ -26,8 +26,10 @@ from autoswe.harness.backends.claude_frames import (
     TASK_OUTPUT_DUPLICATE_MARKER,
     TASK_OUTPUT_PAYLOAD_KEYS,
     TASK_OUTPUT_TRUNCATION_MARKER,
+    TOOL_RESULT_FIELD_LIMIT_BYTES,
     FrameSanitizationError,
     bound_task_output_value,
+    bound_tool_result_value,
     make_sanitizing_transport,
     truncate_utf8,
 )
@@ -271,12 +273,13 @@ def _exception_chain(error: BaseException):
         pending.extend(reversed(children))
 
 
-# ---------- Task/TaskOutput payload bounding (issue #351) ----------
+# ---------- Task/TaskOutput and general tool payload bounding (issue #351/#357) ----------
 
 # A subagent transcript can be duplicated in both ``output`` and ``result``.
 # Keep each copy small enough that the hook's control response and the resulting
 # tool message stay well below the SDK's stdout frame limit.
 _TASK_OUTPUT_STRING_LIMIT = TASK_FIELD_LIMIT_BYTES
+_TOOL_OUTPUT_STRING_LIMIT = TOOL_RESULT_FIELD_LIMIT_BYTES
 _TASK_OUTPUT_TRUNCATION_MARKER = TASK_OUTPUT_TRUNCATION_MARKER
 _TASK_OUTPUT_DUPLICATE_MARKER = TASK_OUTPUT_DUPLICATE_MARKER
 _TASK_OUTPUT_PAYLOAD_KEYS = TASK_OUTPUT_PAYLOAD_KEYS
@@ -288,12 +291,12 @@ def _truncate_task_output_string(value: str) -> str:
 
 
 def _bound_task_output_value(value, *, bound_strings: bool = False):
-    """Compatibility wrapper for the shared raw/visible payload sanitizer."""
+    """Return ``(bounded_value, changed)`` without mutating *value*."""
     return bound_task_output_value(value, bound_strings=bound_strings)
 
 
 async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
-    """Bound oversized Task/TaskOutput results for the CLI's next tool result."""
+    """Bound oversized Task/TaskOutput results (32 KiB) for the next tool result."""
     if not isinstance(input_data, dict) or "tool_response" not in input_data:
         return {}
 
@@ -307,14 +310,12 @@ async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
         return {}
     if not changed:
         return {}
-
     # The raw transport is authoritative, but keep the visible control response
-    # bounded too.  If unrelated metadata makes the serialized value too large,
-    # use a small schema-shaped placeholder rather than sending it back to the
-    # CLI (which could otherwise retain the original oversized output).
+    # bounded too. If unrelated metadata makes the serialized value too large,
+    # use a small schema-shaped placeholder rather than returning the original.
     try:
-        serialized = json.dumps(bounded, ensure_ascii=False)
-        oversized = len(serialized.encode("utf-8")) > FRAME_LIMIT_BYTES
+        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        oversized = len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES
     except (TypeError, ValueError, RecursionError):
         oversized = True
     if oversized:
@@ -324,6 +325,35 @@ async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
                 "result": _TASK_OUTPUT_DUPLICATE_MARKER,
             }
         }
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": bounded,
+        }
+    }
+
+
+async def _post_tool_use_bound_tool_output(input_data, _tool_use_id, _ctx):
+    """Bound oversized Read/Grep/Glob/Bash results (64 KiB) before context entry."""
+    if not isinstance(input_data, dict) or "tool_response" not in input_data:
+        return {}
+
+    response = input_data["tool_response"]
+    try:
+        bounded, changed = bound_tool_result_value(
+            response, limit=_TOOL_OUTPUT_STRING_LIMIT
+        )
+    except (RecursionError, TypeError):
+        return {}
+    if not changed:
+        return {}
+    try:
+        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES:
+            return {}
+    except (TypeError, ValueError, RecursionError):
+        return {}
 
     return {
         "hookSpecificOutput": {
@@ -787,7 +817,11 @@ class ClaudeCodeBackend:
                 HookMatcher(
                     matcher="Task|TaskOutput",
                     hooks=[_post_tool_use_bound_task_output],
-                )
+                ),
+                HookMatcher(
+                    matcher="Read|Grep|Glob|Bash",
+                    hooks=[_post_tool_use_bound_tool_output],
+                ),
             ]
         }
         if spec.can_use_tool is not None:

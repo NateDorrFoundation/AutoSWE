@@ -55,9 +55,11 @@ import time
 import uuid
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from autoswe.core.logging_utils import log
+from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness.backends._proc_kill import kill_tree
+from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.mcp_config import (
     autoswe_repo_root,
@@ -71,6 +73,13 @@ from autoswe.harness.mcp_config import (
 # unbounded memory growth when the child produces pathological output.
 # Mirrors codex.py's bound.
 _MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
+_dbg = get_debug_logger()
+
+# Bundled Pi extension that bounds tool results at the source (before
+# tool_execution_end / message_end / turn_end / agent_end amplification).
+_BOUND_TOOL_RESULTS_EXT = (
+    Path(__file__).resolve().parent / "pi_extensions" / "bound_tool_results.ts"
+)
 
 # The built-in tool allowlist per mode.  ``read_only``/``plan`` get the
 # documented read-only recipe (``docs/pi/usage.md``); ``read_write`` gets the
@@ -623,6 +632,12 @@ def _build_argv(
     if session_dir:
         cmd.extend(["--session-dir", session_dir])
 
+    # Source-level tool-result bounding extension (runs before Pi amplifies
+    # tool output across tool_execution_end / message_end / turn_end / agent_end).
+    # Additive: never clobbers operator-configured extensions.
+    if _BOUND_TOOL_RESULTS_EXT.is_file():
+        cmd.extend(["--extension", str(_BOUND_TOOL_RESULTS_EXT)])
+
     # The prompt is NOT a positional argument: it is written to the subprocess's
     # stdin by the caller (PiBackend._run_async / warm_up_mcp_cache).  pi merges
     # piped stdin into the initial message (docs/pi/usage.md), and this keeps a
@@ -850,6 +865,10 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
                 text = _assistant_text(message)
                 if text:
                     acc.text = text
+                    # Release accumulated deltas now that authoritative text won.
+                    acc._delta_by_index.clear()
+                    acc._delta_streamed.clear()
+                    acc._delta_fired_at.clear()
                     if callback:
                         callback(f"Agent: {text[:120]}")
             # The final message carries the authoritative cost.
@@ -1224,7 +1243,7 @@ class PiBackend:
             error, so the drain below sees a fresh stream to EOF.
             """
             if process.stdout:
-                total_bytes = 0
+                stats = StreamStats()
                 while True:
                     try:
                         raw = await process.stdout.readline()
@@ -1235,7 +1254,10 @@ class PiBackend:
                         # returncode/has_error path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
-                        log(f"[PI] single JSON line exceeded the StreamReader limit ({_MAX_STREAM_BYTES + 1} bytes) — truncating stream")
+                        log(
+                            f"[PI] single JSON line exceeded the StreamReader limit "
+                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                        )
                         acc.has_error = True
                         # Use read() not readline() — if the child writes
                         # non-newline data, readline() would block forever.
@@ -1246,9 +1268,13 @@ class PiBackend:
                         break
                     if not raw:
                         break
-                    total_bytes += len(raw)
-                    if total_bytes > _MAX_STREAM_BYTES:
-                        log(f"[PI] stdout exceeded {_MAX_STREAM_BYTES} bytes — truncating stream")
+                    if stats.total_bytes + len(raw) > _MAX_STREAM_BYTES:
+                        text = raw.decode("utf-8", errors="replace")
+                        stats.record(len(raw), text)
+                        log(
+                            f"[PI] stdout exceeded {_MAX_STREAM_BYTES} bytes — "
+                            f"truncating stream ({stats.summary()})"
+                        )
                         acc.has_error = True
                         while True:
                             leftover = await process.stdout.read(64 * 1024)
@@ -1256,7 +1282,13 @@ class PiBackend:
                                 break
                         break
                     text = raw.decode("utf-8", errors="replace")
+                    stats.record(len(raw), text)
                     _parse_line(text, acc=acc, callback=spec.progress_callback)
+                _dbg.debug(
+                    "[PI] stdout complete bytes=%d (%s)",
+                    stats.total_bytes,
+                    stats.summary(),
+                )
 
         # gather runs the stdout reader, the stderr reader, and the stdin
         # writer together (the prompt is delivered over stdin while the

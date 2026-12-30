@@ -267,6 +267,10 @@ def _map_done_to_status(done_content: str, kind: str = "fix", verdict: str | Non
         # state so decide() can refuse /pr until a /fix addresses the findings.
         if verdict:
             return _verdict_field_to_status(verdict)
+        # Fail closed on an empty review body with no structured verdict —
+        # never silently approve an empty/truncated review.
+        if not review_text.strip():
+            return "failed"
         # Fallback: no structured verdict (e.g. Codex/text path) — scrape the
         # markdown "## Verdict" section as before.
         return parse_review_verdict(review_text)

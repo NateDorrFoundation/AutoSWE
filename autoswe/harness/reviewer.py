@@ -242,12 +242,30 @@ def run_review(
     # found here is an agent edit.
     ensure_worktree_unchanged(wt_path, head_before)
 
-    log(f"[REVIEW] {task['id']} session={result.session_id} cost=${result.cost_usd or 0:.4f}")
+    log(
+        f"[REVIEW] {task['id']} session={result.session_id} "
+        f"subtype={result.subtype} ok={result.ok} cost=${result.cost_usd or 0:.4f}"
+    )
+
+    if not result.ok:
+        return HandlerResult(
+            f"FAILED: review ended with subtype={result.subtype}",
+            cost_usd=result.cost_usd,
+            duration_seconds=result.duration_seconds,
+            session_id=result.session_id,
+        )
 
     # Prefer the schema-validated report when present; fall back to the raw
     # text otherwise (issue #159). Both the file write and the done_content
     # use the same source of truth.
     report_text = _report_text_from_result(result)
+    if not report_text.strip():
+        return HandlerResult(
+            "FAILED: review produced empty output",
+            cost_usd=result.cost_usd,
+            duration_seconds=result.duration_seconds,
+            session_id=result.session_id,
+        )
     # The structured verdict (issue #173 F-18): the status gate reads this
     # before falling back to the markdown "## Verdict" regex.
     verdict = _verdict_from_result(result)

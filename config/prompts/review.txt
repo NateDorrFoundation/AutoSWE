@@ -35,6 +35,13 @@ recommendation — never as an interactive question.
 
 **Focus on the diff.** Your primary job is to review the code changed by this PR and the issue it addresses. Issues in pre-existing, unchanged code are off-topic — note them briefly if you happen to see them, but do not let them derail the review. The verdict is determined by findings in the changed code alone.
 
+## Tool Usage Discipline
+
+- Stay within the current repo worktree; never recursively search `~/.claude`, session logs, `node_modules`, `.venv`, or installed site-packages.
+- Start from the provided diff above and only read targeted surrounding context needed to verify a concrete claim.
+- Use narrow `Grep`/`rg` patterns scoped to specific subdirectories or files, with small match limits (e.g. `head_limit` / `-m 20`) and minimal context (`-C 0` or `-C 2`) — never broad catch-all patterns.
+- Use ranged `Read` calls (`offset` + `limit`) on large files or tests instead of dumping entire files into context.
+
 ## Review Structure: Three-Pass Approach
 
 ### Pass 1 — CRITICAL (must fix before landing)

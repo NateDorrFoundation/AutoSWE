@@ -18,6 +18,7 @@ from typing import Any
 # The field limit includes the truncation marker.  It is deliberately a byte
 # limit: a transcript can contain multi-byte UTF-8 characters.
 TASK_FIELD_LIMIT_BYTES = 32 * 1024
+TOOL_RESULT_FIELD_LIMIT_BYTES = 64 * 1024
 TASK_OUTPUT_TRUNCATION_MARKER = "\n... [truncated]"
 TASK_OUTPUT_DUPLICATE_MARKER = "\n... [duplicate of output omitted]"
 TASK_OUTPUT_PAYLOAD_KEYS = frozenset({"output", "result"})
@@ -151,6 +152,110 @@ def bound_task_output_value(value: Any, *, bound_strings: bool = False):
     return value, False
 
 
+def bound_tool_result_value(
+    value: Any,
+    *,
+    limit: int = TOOL_RESULT_FIELD_LIMIT_BYTES,
+    marker: str = TASK_OUTPUT_TRUNCATION_MARKER,
+):
+    """Return ``(bounded_value, changed)`` without mutating *value*.
+
+    Bounds any string exceeding *limit* UTF-8 bytes recursively inside dicts
+    and lists (for non-Task tools such as ``Read``, ``Grep``, ``Bash``,
+    ``Glob``, and MCP tools).  Unchanged subtrees are reused so small tool
+    results return ``(value, False)`` with no rewrite.
+    """
+    if isinstance(value, str):
+        bounded = truncate_utf8(value, limit, marker)
+        return bounded, bounded != value
+
+    if isinstance(value, dict):
+        changed = False
+        bounded_dict = {}
+        for key, item in value.items():
+            bounded_item, item_changed = bound_tool_result_value(
+                item, limit=limit, marker=marker
+            )
+            bounded_dict[key] = bounded_item
+            changed = changed or item_changed
+        return (bounded_dict if changed else value), changed
+
+    if isinstance(value, list):
+        changed = False
+        bounded_items = []
+        for item in value:
+            bounded_item, item_changed = bound_tool_result_value(
+                item, limit=limit, marker=marker
+            )
+            bounded_items.append(bounded_item)
+            changed = changed or item_changed
+        return (bounded_items if changed else value), changed
+
+    return value, False
+
+
+def _bound_tool_result_blocks(
+    frame: dict,
+    *,
+    task_tool_ids: set[str] | None = None,
+) -> bool:
+    """Bound ``tool_result`` content blocks inside ``message.content`` or ``content``.
+
+    Returns True if *frame* was mutated in place.  Task/TaskOutput/Agent tool
+    results (matched by *task_tool_ids*) use ``TASK_FIELD_LIMIT_BYTES`` (32 KiB);
+    all other tools use ``TOOL_RESULT_FIELD_LIMIT_BYTES`` (64 KiB).
+    """
+    ids = task_tool_ids or set()
+    changed = False
+
+    def _bound_block(block: Any) -> tuple[Any, bool]:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            return block, False
+        if "content" not in block:
+            return block, False
+        tool_use_id = block.get("tool_use_id")
+        is_task = isinstance(tool_use_id, str) and tool_use_id in ids
+        limit = TASK_FIELD_LIMIT_BYTES if is_task else TOOL_RESULT_FIELD_LIMIT_BYTES
+        content = block["content"]
+        bounded_content, content_changed = bound_tool_result_value(
+            content, limit=limit
+        )
+        if not content_changed:
+            return block, False
+        new_block = dict(block)
+        new_block["content"] = bounded_content
+        return new_block, True
+
+    def _bound_container(container: dict) -> bool:
+        content = container.get("content")
+        if isinstance(content, dict):
+            new_block, block_changed = _bound_block(content)
+            if block_changed:
+                container["content"] = new_block
+                return True
+            return False
+        if isinstance(content, list):
+            container_changed = False
+            new_items = []
+            for item in content:
+                new_item, item_changed = _bound_block(item)
+                new_items.append(new_item)
+                container_changed = container_changed or item_changed
+            if container_changed:
+                container["content"] = new_items
+                return True
+        return False
+
+    message = frame.get("message")
+    if isinstance(message, dict) and "content" in message:
+        if _bound_container(message):
+            changed = True
+    if "content" in frame:
+        if _bound_container(frame):
+            changed = True
+    return changed
+
+
 def _is_task_shaped(value: Any) -> bool:
     """Recognize Task/TaskOutput result shapes without rewriting other tools."""
     if isinstance(value, dict):
@@ -242,7 +347,7 @@ def sanitize_ndjson_frame(line: str, *, task_tool_ids: set[str] | None = None) -
     # Match the SDK's stdout parser: object frames are JSON; other lines
     # (including diagnostic output such as "[SandboxDebug]") are passthrough.
     looks_json = stripped.startswith("{")
-    tokens = ("tool_use_result", "toolUseResult", "tool_use", "Task", "Agent")
+    tokens = ("tool_use_result", "toolUseResult", "tool_result", "tool_use", "Task", "Agent")
     if (
         raw_size <= FRAME_LIMIT_BYTES
         and not looks_json
@@ -271,23 +376,34 @@ def sanitize_ndjson_frame(line: str, *, task_tool_ids: set[str] | None = None) -
         for key in result_keys:
             result = frame[key]
             try:
-                should_bound = (
-                    matching_tool
-                    or _is_task_shaped(result)
-                    # A direct string has no shape to inspect.  Bound it at the
-                    # same per-field threshold as a nested output/result value.
-                    or (isinstance(result, str) and _utf8_size(result) > TASK_FIELD_LIMIT_BYTES)
-                )
-                if not should_bound:
-                    continue
-                bounded, result_changed = bound_task_output_value(
-                    result, bound_strings=isinstance(result, str)
-                )
+                is_task = matching_tool or _is_task_shaped(result)
+                if is_task:
+                    bounded, result_changed = bound_task_output_value(
+                        result, bound_strings=isinstance(result, str)
+                    )
+                elif isinstance(result, str) and _utf8_size(result) > TASK_FIELD_LIMIT_BYTES:
+                    # Direct raw string with no tool metadata: bound at the
+                    # stricter 32 KiB Task limit.
+                    bounded, result_changed = bound_task_output_value(
+                        result, bound_strings=True
+                    )
+                else:
+                    # Non-Task tool_use_result (Read, Grep, Bash, Glob, MCP):
+                    # bound oversized string payloads to 64 KiB UTF-8.
+                    bounded, result_changed = bound_tool_result_value(
+                        result, limit=TOOL_RESULT_FIELD_LIMIT_BYTES
+                    )
             except (RecursionError, TypeError, ValueError):
-                raise FrameSanitizationError("Claude task payload could not be bounded") from None
+                raise FrameSanitizationError("Claude tool payload could not be bounded") from None
             if result_changed:
                 frame[key] = bounded
                 changed = True
+
+    try:
+        if _bound_tool_result_blocks(frame, task_tool_ids=task_tool_ids):
+            changed = True
+    except (RecursionError, TypeError, ValueError):
+        raise FrameSanitizationError("Claude tool_result block could not be bounded") from None
 
     if changed:
         serialized = _serialize_frame(frame)

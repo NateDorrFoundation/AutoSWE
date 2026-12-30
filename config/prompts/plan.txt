@@ -13,6 +13,12 @@ Repo is checked out at the current working directory on branch {{BASE_BRANCH}}.
 Use relative paths for all file operations — the working directory IS the repo root.
 Read the relevant code to understand the issue.
 
+## Tool Usage Discipline
+
+- Stay within the current repo worktree; never recursively search `~/.claude`, session logs, `node_modules`, `.venv`, or installed site-packages.
+- Use narrow `Grep`/`rg` patterns scoped to specific subdirectories or files, with small match limits (e.g. `head_limit` / `-m 20`) and minimal context (`-C 0` or `-C 2`).
+- Use ranged `Read` calls (`offset` + `limit`) on large files or tests instead of dumping entire files into context.
+
 ---
 
 ## Planning Workflow

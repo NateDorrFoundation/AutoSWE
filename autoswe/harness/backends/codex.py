@@ -53,8 +53,9 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autoswe.core.logging_utils import log
+from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness.backends._proc_kill import kill_tree
+from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import CLAUDE_COMMENT_TOOL_NAMES, RunResult, RunSpec
 from autoswe.harness.backends.codex_pricing import estimate_cost
 
@@ -63,6 +64,7 @@ from autoswe.harness.backends.codex_pricing import estimate_cost
 # Linux) and unbounded memory growth when the child process produces
 # pathological output.
 _MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
+_dbg = get_debug_logger()
 
 # Whether the installed Codex CLI supports --output-last-message.
 # None = unprobed; True/False = result of _probe_output_last_message_support().
@@ -761,7 +763,7 @@ class CodexBackend:
             this error, so the drain below sees a fresh stream to EOF.
             """
             if process.stdout:
-                total_bytes = 0
+                stats = StreamStats()
                 while True:
                     try:
                         raw = await process.stdout.readline()
@@ -772,7 +774,10 @@ class CodexBackend:
                         # returncode/turn_failed path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
-                        log(f"[CODEX] single JSONL line exceeded the StreamReader limit ({_MAX_STREAM_BYTES + 1} bytes) — truncating stream")
+                        log(
+                            f"[CODEX] single JSONL line exceeded the StreamReader limit "
+                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                        )
                         acc.turn_failed = True
                         # Use read() not readline() — if the child writes
                         # non-newline data, readline() would block forever.
@@ -783,9 +788,13 @@ class CodexBackend:
                         break
                     if not raw:
                         break
-                    total_bytes += len(raw)
-                    if total_bytes > _MAX_STREAM_BYTES:
-                        log(f"[CODEX] stdout exceeded {_MAX_STREAM_BYTES} bytes — truncating stream")
+                    if stats.total_bytes + len(raw) > _MAX_STREAM_BYTES:
+                        text = raw.decode("utf-8", errors="replace")
+                        stats.record(len(raw), text)
+                        log(
+                            f"[CODEX] stdout exceeded {_MAX_STREAM_BYTES} bytes — "
+                            f"truncating stream ({stats.summary()})"
+                        )
                         acc.turn_failed = True
                         # Drain remaining data without parsing to prevent deadlock.
                         # Use read() not readline() — if the child writes
@@ -796,11 +805,17 @@ class CodexBackend:
                                 break
                         break
                     text = raw.decode("utf-8", errors="replace")
+                    stats.record(len(raw), text)
                     _parse_jsonl_line(
                         text,
                         acc=acc,
                         callback=spec.progress_callback,
                     )
+                _dbg.debug(
+                    "[CODEX] stdout complete bytes=%d (%s)",
+                    stats.total_bytes,
+                    stats.summary(),
+                )
 
         try:
             # Run stdout and stderr readers concurrently, with overall timeout.

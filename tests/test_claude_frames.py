@@ -482,3 +482,71 @@ def test_transport_forwards_resume_fork_env_and_stdio_options():
     positioned = replace(captured["options"], resume_session_at="message-123")
     positioned_transport = make_sanitizing_transport("p", positioned)
     assert positioned_transport._inner._options.resume_session_at == "message-123"
+
+
+def test_non_task_tool_use_result_is_bounded_at_64kib():
+    """Oversized Read/Grep/Bash tool_use_result fields are bounded to 64 KiB."""
+    from autoswe.harness.backends.claude_frames import (
+        TASK_OUTPUT_TRUNCATION_MARKER,
+        TOOL_RESULT_FIELD_LIMIT_BYTES,
+        sanitize_ndjson_frame,
+    )
+
+    big_stdout = "g" * (200 * 1024)
+    frame = {
+        "type": "user",
+        "tool_use_result": {
+            "stdout": big_stdout,
+            "stderr": "",
+            "interrupted": False,
+        },
+    }
+    raw = json.dumps(frame)
+    sanitized = sanitize_ndjson_frame(raw)
+    parsed = json.loads(sanitized)
+    stdout = parsed["tool_use_result"]["stdout"]
+    assert len(stdout.encode("utf-8")) <= TOOL_RESULT_FIELD_LIMIT_BYTES
+    assert stdout.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+    assert parsed["tool_use_result"]["interrupted"] is False
+
+
+def test_non_task_tool_result_content_block_is_bounded_at_64kib():
+    """Oversized tool_result content blocks (Read/Grep/Bash) are bounded to 64 KiB."""
+    from autoswe.harness.backends.claude_frames import (
+        TASK_OUTPUT_TRUNCATION_MARKER,
+        TOOL_RESULT_FIELD_LIMIT_BYTES,
+        sanitize_ndjson_frame,
+    )
+
+    big_file = "é" * (50 * 1024)  # 100 KiB UTF-8
+    frame = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_read_1",
+                    "content": big_file,
+                }
+            ],
+        },
+    }
+    raw = json.dumps(frame, ensure_ascii=False)
+    sanitized = sanitize_ndjson_frame(raw)
+    parsed = json.loads(sanitized)
+    content = parsed["message"]["content"][0]["content"]
+    assert len(content.encode("utf-8")) <= TOOL_RESULT_FIELD_LIMIT_BYTES
+    assert content.endswith(TASK_OUTPUT_TRUNCATION_MARKER)
+
+
+def test_small_non_task_tool_result_passes_through_unchanged():
+    """Small tool_result frames are returned byte-for-byte without rewrite."""
+    from autoswe.harness.backends.claude_frames import sanitize_ndjson_frame
+
+    frame = {
+        "type": "user",
+        "tool_use_result": {"stdout": "ok\n", "stderr": ""},
+    }
+    raw = json.dumps(frame)
+    assert sanitize_ndjson_frame(raw) == raw

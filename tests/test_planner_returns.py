@@ -1676,3 +1676,42 @@ def test_run_plan_codex_text_tag_questions(tmp_path, mock_gh_post_comment):
     assert result.done_content.startswith("WAITING:")
     assert len(mock_gh_post_comment.posted) == 1
     assert "Which database" in mock_gh_post_comment.posted[0]["body"]
+
+
+def test_run_plan_fails_closed_on_backend_error_without_plan_or_question(
+    tmp_path, mock_gh_post_comment
+):
+    """When ok=False and no plan/question was posted, fail closed instead of waiting."""
+    task = make_task()
+    failed = RunResult(text="partial output before overflow", session_id="sess-overflow", subtype="error", ok=False)
+
+    with _patch_worktree(tmp_path):
+        with FETCH_COMMENTS_PATCH:
+            with patch("autoswe.harness.runner.run", return_value=failed):
+                from autoswe.harness.planner import run_plan
+                result = run_plan(task, {}, {"GITHUB_TOKEN": "tok"})
+
+    assert result.done_content.startswith("FAILED:")
+    assert "subtype=error" in result.done_content
+    assert len(mock_gh_post_comment.posted) == 0
+
+
+def test_run_plan_ask_user_question_early_exit_still_waits(
+    tmp_path, mock_gh_post_comment
+):
+    """Intentional AskUserQuestion early-exit (subtype=None) stays in waiting."""
+    task = make_task()
+    early_exit = RunResult(text="", session_id="sess-q", subtype=None, ok=False)
+
+    def fake_cut(_task, _rc, state, **_kwargs):
+        state["asked_question_md"] = "## Questions\n\n1. Which option?"
+        return None
+
+    with _patch_worktree(tmp_path):
+        with FETCH_COMMENTS_PATCH:
+            with patch("autoswe.harness.planner.make_can_use_tool", side_effect=fake_cut):
+                with patch("autoswe.harness.runner.run", return_value=early_exit):
+                    from autoswe.harness.planner import run_plan
+                    result = run_plan(task, {}, {"GITHUB_TOKEN": "tok"})
+
+    assert result.done_content.startswith("WAITING:")

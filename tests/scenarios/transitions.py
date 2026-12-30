@@ -2100,10 +2100,11 @@ TRANSITIONS: list[dict[str, Any]] = [
         "description": (
             "antigravity-specific: /plan whose agy run ends with result status "
             "WAITING (the CLI paused on interactive input under --print mode). "
-            "Phase 1 maps WAITING→error subtype; the planner never inspects the "
-            "subtype, so a tagless response falls through to the raw-text branch "
-            "and the task parks in waiting (resumable) on BOTH axes."
+            "Phase 1 maps WAITING→error subtype; the planner fails closed on "
+            "non-ok subtypes when no plan or question was posted, so the task "
+            "lands in failed."
         ),
+        "skip_backends": ["claude_code"],
         "start": {
             "issue": {"body": "/plan"},
             "queue_task": None,
@@ -2118,10 +2119,9 @@ TRANSITIONS: list[dict[str, Any]] = [
         ],
         "git_calls": ["create_worktree"],
         "expect": {
-            "label_after": "autoswe:waiting",
-            "autoswe_status": "waiting",
-            "session_id": "s-agy-plan-42",
-            "comment_contains": ["Claude's response", "deployment target"],
+            "label_after": "autoswe:failed",
+            "autoswe_status": "failed",
+            "comment_contains": ["Failed:", "subtype=error"],
             "claude_permission": "plan",
         },
     },
@@ -3708,7 +3708,7 @@ PI_TRANSITIONS: list[str] = [
 ANTIGRAVITY_TRANSITIONS: list[str] = [
     "fresh_plan_command",                       # text-pattern plan + staged --settings enforcement (mode, no skip flag); Phase 5: also the kept text-fallback row — mcp advertised, tool never called, planner falls through to tag parse
     "agy_plan_structured_output",               # --json-schema plan payload preferred over the tags
-    "agy_plan_waiting_status",                  # result WAITING → planner parks the task in waiting
+    "agy_plan_waiting_status",                  # result WAITING → error subtype → planner fails closed to failed
     "agy_plan_mcp_post_plan",                   # Phase 5: eager post_plan tool pair → has_mcp PLAN_READY + #241 re-push
     "agy_plan_mcp_post_question",               # Phase 5: eager post_question tool pair → has_mcp WAITING (question-terminal)
     "agy_plan_permission_mode_mismatch",        # §4.4: init attests always-proceed on a plan run → backend refuses → failed
