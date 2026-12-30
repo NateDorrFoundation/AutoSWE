@@ -295,6 +295,41 @@ def _bound_task_output_value(value, *, bound_strings: bool = False):
     return bound_task_output_value(value, bound_strings=bound_strings)
 
 
+def _task_output_serialized_size(value) -> int | None:
+    """Return the UTF-8 size of a hook value, or None if it is not serializable."""
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return len(serialized.encode("utf-8", errors="surrogatepass"))
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return None
+
+
+def _bound_oversized_task_output(value):
+    """Bound an oversized response without changing its container types.
+
+    The first pass truncates only strings that exceed the task field limit and
+    preserves small metadata. If container/key overhead still exceeds the frame
+    ceiling, the second pass removes string content while retaining dict keys
+    and list lengths. If even that cannot fit, raise a controlled frame error
+    rather than discard the response schema or return an invalid placeholder.
+    """
+    try:
+        bounded, _ = bound_tool_result_value(value, limit=_TASK_OUTPUT_STRING_LIMIT)
+        size = _task_output_serialized_size(bounded)
+        if size is not None and size <= FRAME_LIMIT_BYTES:
+            return bounded
+
+        bounded, _ = bound_tool_result_value(bounded, limit=0)
+        size = _task_output_serialized_size(bounded)
+        if size is not None and size <= FRAME_LIMIT_BYTES:
+            return bounded
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        pass
+    raise FrameSanitizationError(
+        "Claude visible response could not be bounded without changing its shape"
+    )
+
+
 async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
     """Bound oversized Task/TaskOutput results (32 KiB) for the next tool result."""
     if not isinstance(input_data, dict) or "tool_response" not in input_data:
@@ -305,16 +340,19 @@ async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
         bounded, changed = _bound_task_output_value(
             response, bound_strings=isinstance(response, str)
         )
-    except (RecursionError, TypeError):
+    except (RecursionError, TypeError, ValueError):
         # Hooks must not turn a malformed tool response into a failed run.
         return {}
-    if not changed:
+
+    # Check the complete visible value even when no output/result field changed:
+    # unrelated metadata can itself make the response exceed the frame ceiling.
+    size = _task_output_serialized_size(bounded)
+    if size is None and not changed:
+        # Preserve the existing no-op behavior for malformed responses.
         return {}
-    try:
-        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
-        if len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES:
-            return {}
-    except (TypeError, ValueError, RecursionError):
+    if size is None or size > FRAME_LIMIT_BYTES:
+        bounded = _bound_oversized_task_output(bounded)
+    elif not changed:
         return {}
 
     return {

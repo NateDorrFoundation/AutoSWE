@@ -1826,7 +1826,8 @@ def test_merge_writes_atomically_via_os_replace(agy_config_path):
     assert leftovers == []
 
 
-def test_no_mcp_servers_never_touches_config(agy_config_path):
+def test_no_mcp_servers_never_touches_config(agy_config_path, monkeypatch):
+    monkeypatch.delenv("AUTOSWE_COMMENT_ID", raising=False)
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     _, captured = _full_run(_spec(), proc)
     assert not agy_config_path.exists()
