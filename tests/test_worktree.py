@@ -928,7 +928,9 @@ def _fake_run_router(calls, rev_parse_out, porcelain_out):
         calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
-        if "rev-parse" in args:
+        if "rev-parse" in args and "--show-toplevel" in args:
+            result.stdout = str(Path(args[2]).resolve())
+        elif "rev-parse" in args:
             result.stdout = rev_parse_out
         elif "status" in args and "--porcelain" in args:
             result.stdout = porcelain_out
@@ -952,6 +954,24 @@ def test_ensure_worktree_unchanged_noop_when_clean(tmp_path):
     # No reset / clean issued
     assert not any("reset" in c and "--hard" in c for c in calls)
     assert not any("clean" in c for c in calls)
+
+
+def test_ensure_worktree_unchanged_ignores_parent_repository(tmp_path):
+    """A nested directory must not clean its parent Git repository."""
+    import subprocess
+
+    from autoswe.vcs.worktree import ensure_worktree_unchanged
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    subprocess.run(["git", "-C", str(parent), "init"], check=True, capture_output=True)
+    wt = parent / "nested"
+    wt.mkdir()
+    artifact = wt / "artifact.txt"
+    artifact.write_text("keep me")
+
+    assert ensure_worktree_unchanged(wt, None) is False
+    assert artifact.read_text() == "keep me"
 
 
 def test_ensure_worktree_unchanged_rolls_back_uncommitted_edit(tmp_path):

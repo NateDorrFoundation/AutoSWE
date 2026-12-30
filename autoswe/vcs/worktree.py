@@ -84,6 +84,25 @@ def _run(args: list, cwd: Path | None = None, check: bool = True) -> subprocess.
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=check, **GIT_TEXT_ARGS)
 
 
+def _is_worktree_root(wt: Path) -> bool:
+    """Return whether Git treats *wt* as the top-level worktree.
+
+    Git otherwise discovers a parent repository when ``wt`` is an ordinary
+    nested directory.  Cleanup and index queries must never operate on that
+    repository, so an unconfirmed or different root fails closed.
+    """
+    try:
+        result = _run(
+            ["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return False
+        return Path(result.stdout.strip()).resolve() == wt.resolve()
+    except Exception:
+        return False
+
+
 # Lines written to the shared repo-local git exclude. These keep build
 # artifacts (from any pytest run a coding session does) and the auto-generated
 # CLAUDE.md out of the per-issue branch:
@@ -486,6 +505,9 @@ def ensure_worktree_unchanged(wt: Path, head_before: str | None) -> bool:
 
     Returns True if a rollback was performed, False if the worktree was clean.
     """
+    if not _is_worktree_root(wt):
+        return False
+
     head_after = _run(
         ["git", "-C", str(wt), "rev-parse", "HEAD"], check=False
     ).stdout.strip()

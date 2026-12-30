@@ -53,7 +53,12 @@ def _agents_md_tracked(wt: Path) -> bool:
     (malformed worktree, missing git, ...) falls back to plain file existence
     so a git hiccup can never wedge the init flow (non-fatal by design).
     """
-    from autoswe.vcs.worktree import _run
+    from autoswe.vcs.worktree import _is_worktree_root, _run
+
+    if not _is_worktree_root(wt):
+        # Not a worktree root (or Git is unavailable): use the documented
+        # plain-existence fallback instead of querying a parent repository.
+        return True
 
     try:
         res = _run(
