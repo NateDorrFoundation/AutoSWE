@@ -2,7 +2,7 @@ import contextlib
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.providers.base import PRResult
 from autoswe.providers.factory import get_tracker, get_vcs
 from autoswe.vcs import worktree as worktree_mod
@@ -159,8 +159,16 @@ def open_pr(
     base_fallback_note = ""
     try:
         wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
-        if target_branch is None and wt.exists() and not worktree_mod.remote_branch_exists_on(wt, base_branch):
-            actual_default = worktree_mod.remote_default_branch(wt)
+        if (
+            target_branch is None
+            and wt.exists()
+            and not worktree_mod.remote_branch_exists_on(
+                wt, base_branch, owner=owner, repo=repo, token=token, provider=provider,
+            )
+        ):
+            actual_default = worktree_mod.remote_default_branch(
+                wt, owner=owner, repo=repo, token=token, provider=provider,
+            )
             if actual_default and actual_default != base_branch:
                 log(f"[SHIP] base branch '{base_branch}' missing on origin — "
                     f"targeting repo default '{actual_default}' (issue #260)")
@@ -231,4 +239,4 @@ def open_pr(
         return f"DONE: PR {pr_display}"
     except Exception as e:  # Poller resilience — any PR creation failure is caught and reported
         dbg.error("open_pr: failed: %s", e, exc_info=True)
-        return f"FAILED: could not create PR: {e}"
+        return f"FAILED: could not create PR: {mask_sensitive(str(e))}"

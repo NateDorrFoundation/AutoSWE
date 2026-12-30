@@ -247,6 +247,24 @@ def test_open_pr_api_fallback_failure(mock_gh_post_comment):
     assert "could not create PR" in result
 
 
+def test_open_pr_masks_sensitive_token_in_error(mock_gh_post_comment):
+    """Exceptions containing embedded PATs/tokens must be masked in the returned string."""
+    task = make_task()
+    secret = "ghp_1234567890abcdefghijklmnop1234567890"
+    err = RuntimeError(f"git push failed for https://x-access-token:{secret}@github.com/o/r.git")
+
+    with patch("autoswe.vcs.ship.get_vcs") as mock_get_vcs, \
+         patch("autoswe.vcs.ship.get_tracker") as mock_get_tracker:
+        mock_get_vcs.return_value = _mock_vcs(raise_exc=err)
+        mock_get_tracker.return_value = _mock_tracker()
+
+        from autoswe.vcs.ship import open_pr
+        result = open_pr(task, {"GITHUB_TOKEN": "tok"})
+
+    assert result.startswith("FAILED: could not create PR:")
+    assert secret not in result
+
+
 # ---------------------------------------------------------------------------
 # open_pr — PR body and title
 # ---------------------------------------------------------------------------
@@ -314,11 +332,11 @@ def _stub_wt_guard(monkeypatch, tmp_path, *, wt_exists: bool,
     )
     monkeypatch.setattr(
         "autoswe.vcs.ship.worktree_mod.remote_branch_exists_on",
-        lambda wt_path, branch: branch_exists,
+        lambda wt_path, branch, **_kw: branch_exists,
     )
     monkeypatch.setattr(
         "autoswe.vcs.ship.worktree_mod.remote_default_branch",
-        lambda wt_path: default,
+        lambda wt_path, **_kw: default,
     )
     return wt
 

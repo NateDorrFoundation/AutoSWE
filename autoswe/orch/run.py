@@ -333,7 +333,7 @@ def _run_sync(
                 f"Merging `origin/{sync_base}` into "
                 f"`{work_branch}`&hellip;{BOT_MARKER}"
             )
-        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg)
+        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg, token=token)
         log(f"[SYNC] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} ahead={result.get('ahead', 0)}")
         if result.get("synced"):
             branch = result["branch"]
@@ -420,7 +420,7 @@ def _run_catchup(
     try:
         worktree_mod.ensure_clone(owner, repo, token, cfg, downstream, provider, default_branch=base_branch)
         main = worktree_mod.main_clone_path(owner, repo, cfg, provider)
-        worktree_mod.fetch_prune(main)
+        worktree_mod.fetch_prune(main, owner=owner, repo=repo, token=token, provider=provider)
         for branch in (upstream, downstream):
             if not worktree_mod.remote_branch_exists(main, branch):
                 return DispatchResult(done_content=f"FAILED: `{branch}` does not exist on origin")
@@ -445,7 +445,7 @@ def _run_catchup(
         # Catch-up is always a merge: a rebase would rewrite the downstream work
         # branch and, once squash/rebase merged, break ancestry for the next run.
         merge_cfg = {**cfg, "SYNC_STRATEGY": "merge"}
-        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, upstream, provider, merge_cfg)
+        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, upstream, provider, merge_cfg, token=token)
         log(f"[CATCHUP] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} behind={behind}")
 
         conflict_files: list[str] = []
@@ -527,7 +527,7 @@ def _sync_before_dispatch(
             default_branch=base_branch, pull_strategy="reset", push_new=True,
         )
 
-    sync_result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg)
+    sync_result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg, token=token)
     log(f"[SYNC] {task['id']} pre-{phase} synced={sync_result.get('synced')} conflict={sync_result.get('conflict')}")
 
     if sync_result.get("conflict") and sync_result.get("rebase"):

@@ -841,7 +841,7 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
             token = os.environ.get("PAT", "") or repo_cfg.get("pat", "")
             ensure_clone(owner, repo, token, cfg, base_branch=base_branch, provider=provider)
             msg = f"autoswe: recovered orphaned changes from interrupted run (issue #{issue_num})"
-            commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg)
+            commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg, token=token)
             log(f"[RECOVER] {slug}: committed and pushed orphaned changes")
         except Exception as e:
             dbg.error("recover: commit_and_push failed for %s: %s", slug, e, exc_info=True)
@@ -1327,6 +1327,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 purged = purge_gone_branches(
                     owner, repo, cfg, provider=provider,
                     skip_issue_numbers=in_flight,
+                    token=repo_cfg.get("pat", "") or repo_cfg.get("token", ""),
                 )
                 if purged:
                     log(

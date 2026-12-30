@@ -200,6 +200,7 @@ def ensure_claude_md(
                 base_branch,
                 provider,
                 cfg=cfg,
+                token=task.get("_token", ""),
             )
             dbg.debug("CLAUDE.md committed and pushed to %s/%s#%s", owner, repo, issue_num)
         else:

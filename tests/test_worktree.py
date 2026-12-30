@@ -62,7 +62,7 @@ def test_ensure_clone_creates_when_missing(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -94,7 +94,7 @@ def test_create_worktree_returns_path(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.stdout = ""  # No remote branch exists
@@ -140,7 +140,7 @@ def test_apply_pull_strategy_skips_when_branch_not_on_origin(tmp_path):
 
     reset_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -173,7 +173,7 @@ def test_create_worktree_reuse_local_only_branch(tmp_path, monkeypatch):
     wt_path = tmp_path / "worktrees" / "o_r" / "issue-1"
     wt_path.mkdir(parents=True, exist_ok=True)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -198,7 +198,7 @@ def _link_fake_run():
     new-branch / link code path is taken). `rev-parse origin/main` -> full SHA
     that create_worktree passes to link_branch_to_issue.
     """
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -222,6 +222,7 @@ def _mock_vcs(link_calls):
     vcs.worktree_path_parts.return_value = ("o", "r")
     # worktree path layout (issue #168 seam table): GitHub → (owner, repo).
     vcs.worktree_path_parts.return_value = ("o", "r")
+    vcs.clone_url.return_value = "https://x-access-token:token@github.com/o/r.git"
     vcs.capabilities.return_value = frozenset(Capability)
 
     def _record_link(issue_num, commit_sha, branch):
@@ -301,7 +302,7 @@ def test_apply_pull_strategy_reset_runs_when_fetch_succeeds(tmp_path):
 
     reset_called = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -328,7 +329,7 @@ def test_commit_and_push_returns_dict_on_changes(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         cmd = " ".join(args)
@@ -364,7 +365,7 @@ def test_commit_and_push_returns_dict_no_changes(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         cmd = " ".join(args)
@@ -392,7 +393,7 @@ def test_commit_and_push_pushes_after_commit(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))  # store copy of args list
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -429,7 +430,7 @@ def test_commit_and_push_preserves_auto_commits(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -476,7 +477,7 @@ def test_commit_and_push_amend_uses_correct_message(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -518,7 +519,7 @@ def test_commit_and_push_multi_fix_preserves_history(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -579,7 +580,7 @@ def test_commit_and_push_detects_pushed_session_commit_with_before_sha(tmp_path,
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -649,7 +650,7 @@ def test_commit_and_push_detects_pushed_commit_when_local_ref_behind_origin(tmp_
     call_order = []
     state = {"reset_done": False}
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -713,7 +714,7 @@ def test_commit_and_push_before_sha_none_pushed_commit_invisible(tmp_path, monke
     """
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         # Agent pushed: origin/autoswe/issue-1 == HEAD; clean tree.
@@ -743,7 +744,7 @@ def test_commit_and_push_before_sha_no_changes(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         if "aaa0000..HEAD" in cmd_str:
@@ -840,7 +841,7 @@ def test_is_dirty_returns_true_when_changes(tmp_path):
     """is_dirty returns True when git status --porcelain has output."""
     from autoswe.vcs.worktree import is_dirty
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = " M modified_file.py\n"
@@ -854,7 +855,7 @@ def test_is_dirty_returns_false_when_clean(tmp_path):
     """is_dirty returns False when git status --porcelain is empty."""
     from autoswe.vcs.worktree import is_dirty
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -870,7 +871,7 @@ def test_is_dirty_calls_porcelain(tmp_path):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -893,7 +894,7 @@ def test_reset_clean_issues_correct_commands(tmp_path):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -924,7 +925,7 @@ def _fake_run_router(calls, rev_parse_out, porcelain_out):
     rev-parse HEAD → rev_parse_out; status --porcelain → porcelain_out;
     reset/clean → empty. Records every argv in *calls*.
     """
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -1032,7 +1033,7 @@ def test_sync_branch_returns_dict(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -1081,7 +1082,7 @@ def test_sync_branch_counts_ahead_commits(tmp_path, monkeypatch):
     """sync_branch should count commits ahead of base branch."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         cmd_str = " ".join(args)
@@ -1108,7 +1109,7 @@ def test_sync_branch_resets_to_origin(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -1135,7 +1136,7 @@ def test_sync_branch_merges_onto_base(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -1160,7 +1161,7 @@ def test_sync_branch_conflict_left_in_place(tmp_path, monkeypatch):
     """sync_branch should leave merge conflicts in place (no abort) for caller to resolve."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         # Match "git merge" subcommand specifically (not rev-parse --git-path rebase-merge)
         is_merge_cmd = "merge" in args and "rev-parse" not in args
@@ -1201,7 +1202,7 @@ def test_sync_branch_skips_reset_when_remote_ref_missing(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         cmd = " ".join(args)
@@ -1244,7 +1245,7 @@ def test_sync_branch_does_reset_when_remote_ref_exists(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         cmd = " ".join(args)
@@ -1325,7 +1326,7 @@ def test_azure_ensure_clone_inline_repo_cfg(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(args)
         result = MagicMock()
         result.returncode = 0
@@ -1362,7 +1363,7 @@ def test_get_default_branch_origin_head(tmp_path, monkeypatch):
 
     symbolic_ref_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         if "symbolic-ref" in cmd_str:
@@ -1402,7 +1403,7 @@ def test_get_default_branch_origin_head_refname_regression(tmp_path, monkeypatch
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         if "symbolic-ref" in cmd_str:
@@ -1434,7 +1435,7 @@ def test_get_default_branch_fallback_to_base_branch(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 1  # symbolic-ref and ls-remote --symref both fail
         result.stdout = ""
@@ -1462,7 +1463,7 @@ def test_get_default_branch_ls_remote_symref_fallback(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         if "symbolic-ref" in cmd_str:
@@ -1497,7 +1498,7 @@ def test_get_default_branch_indirect_origin_head(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd_str = " ".join(args)
         if "symbolic-ref" in cmd_str:
@@ -1529,7 +1530,7 @@ def test_get_default_branch_ls_remote_fallback(tmp_path, monkeypatch):
 
     call_count = [0]
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -1566,7 +1567,7 @@ def test_ensure_clone_custom_branch_uses_default(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -1604,7 +1605,7 @@ def test_ensure_clone_fresh_uses_default_branch(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -1654,7 +1655,7 @@ def test_ensure_clone_fresh_auto_detects_default(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -1699,7 +1700,7 @@ def test_ensure_clone_fresh_remote_head_auto_detects_default(tmp_path, monkeypat
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -1740,7 +1741,7 @@ def test_create_worktree_custom_branch_does_not_crash(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""  # No remote branch exists
@@ -1774,7 +1775,7 @@ def test_create_worktree_explicit_default_branch(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""
@@ -1810,7 +1811,7 @@ def test_create_worktree_pull_strategy_reset_on_reuse(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""
@@ -1841,7 +1842,7 @@ def test_create_worktree_pull_strategy_merge_on_reuse(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""
@@ -1872,7 +1873,7 @@ def test_create_worktree_pull_strategy_merge_conflict(tmp_path, monkeypatch):
 
     call_count = [0]
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         result = MagicMock()
         cmd = " ".join(args)
@@ -1907,7 +1908,7 @@ def test_get_merge_conflict_files_empty(tmp_path, monkeypatch):
     """get_merge_conflict_files returns [] when no conflicts."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.stdout = ""
         result.returncode = 1
@@ -1927,7 +1928,7 @@ def test_get_merge_conflict_files_populated(tmp_path, monkeypatch):
     """get_merge_conflict_files returns file list during conflict."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.stdout = "src/a.py\nsrc/b.py\n"
         result.returncode = 0
@@ -1956,7 +1957,7 @@ def test_commit_and_push_logs_agent_commits(tmp_path, monkeypatch):
         log_calls.append(msg)
 
     call_index = [0]
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_index[0] += 1
         result = MagicMock()
         result.returncode = 0
@@ -1997,7 +1998,7 @@ def test_commit_and_push_skips_amend_for_merge_commit(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -2035,7 +2036,7 @@ def test_commit_and_push_amends_normal_commit(tmp_path, monkeypatch):
 
     call_order = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(list(args))
         result = MagicMock()
         cmd_str = " ".join(args)
@@ -2073,7 +2074,7 @@ def test_sync_branch_returns_commit_sha_and_changed(tmp_path, monkeypatch):
 
     rev_parse_count = [0]
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         rev_parse_count[0] += 1
         result = MagicMock()
         result.returncode = 0
@@ -2110,7 +2111,7 @@ def test_sync_branch_unchanged(tmp_path, monkeypatch):
     """sync_branch changed=False when HEAD doesn't move."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         cmd_str = " ".join(args)
@@ -2147,7 +2148,7 @@ def test_create_worktree_push_new_pushes_on_first_create(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""  # No remote branch exists
@@ -2175,7 +2176,7 @@ def test_create_worktree_push_new_no_push_on_reuse(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""
@@ -2204,7 +2205,7 @@ def test_create_worktree_push_new_default_false(tmp_path, monkeypatch):
 
     run_calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""  # No remote branch exists
@@ -2233,7 +2234,7 @@ def test_ensure_clone_clone_fails_propagates(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     call_count = [0]
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         cmd = " ".join(args)
         if "clone" in cmd:
@@ -2258,7 +2259,7 @@ def test_ensure_clone_fetch_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     call_order = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_order.append(" ".join(args))
         cmd = " ".join(args)
         if "fetch" in cmd:
@@ -2286,7 +2287,7 @@ def test_ensure_clone_reset_hard_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     call_count = [0]
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         cmd = " ".join(args)
         if "reset" in cmd and "--hard" in cmd:
@@ -2313,7 +2314,7 @@ def test_create_worktree_existing_branch_path(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         cmd = " ".join(args)
@@ -2347,7 +2348,7 @@ def test_create_worktree_new_branch_uses_minus_b(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""  # No remote branch
@@ -2373,7 +2374,7 @@ def test_commit_and_push_no_changes_returns_false(tmp_path, monkeypatch):
     """commit_and_push returns committed=False when working tree is clean."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd = " ".join(args)
         if "--cached" in cmd and "--quiet" in cmd:
@@ -2399,7 +2400,7 @@ def test_commit_and_push_push_fails_raises(tmp_path, monkeypatch):
     """commit_and_push raises when push fails."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd = " ".join(args)
         if "--cached" in cmd and "--quiet" in cmd:
@@ -2424,7 +2425,7 @@ def test_sync_branch_conflict_returns_conflict_files(tmp_path, monkeypatch):
     """sync_branch returns conflict=True and lists conflicted files."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         is_merge_cmd = "merge" in args and "rev-parse" not in args
         if is_merge_cmd and "--no-edit" in args and "origin/main" in args:
@@ -2458,7 +2459,7 @@ def test_sync_branch_push_fails_after_merge(tmp_path, monkeypatch):
     """sync_branch raises when push fails after successful merge."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd = " ".join(args)
         if "push" in cmd and "origin" in cmd and "autoswe" in cmd:
@@ -2482,7 +2483,7 @@ def test_sync_branch_no_conflict_pushes_plain(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -2509,7 +2510,7 @@ def test_commit_and_push_resets_when_behind_origin(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         cmd = " ".join(args)
@@ -2542,7 +2543,7 @@ def test_get_merge_conflict_files_with_empty_lines(tmp_path, monkeypatch):
     """get_merge_conflict_files handles trailing newlines and empty lines."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.stdout = "src/a.py\n\nsrc/b.py\n\n"  # Empty lines
         result.returncode = 0
@@ -2571,7 +2572,7 @@ def test_create_worktree_pull_strategy_none(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         result.stdout = ""
@@ -2610,7 +2611,7 @@ def test_ensure_clone_git_timeout(tmp_path, monkeypatch):
     main = tmp_path / "worktrees" / "o_r" / "_main"
     main.mkdir(parents=True, exist_ok=True)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         raise RuntimeError("git command timed out")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -2624,7 +2625,7 @@ def test_sync_branch_git_error(tmp_path, monkeypatch):
     """sync_branch raises on unexpected git error."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         raise RuntimeError("git: unable to resolve reference")
 
     wt_dir = tmp_path / "worktree"
@@ -2641,7 +2642,7 @@ def test_commit_and_push_git_lock_timeout(tmp_path, monkeypatch):
     """commit_and_push raises when git lock is held by another process."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         raise RuntimeError("Could not lock ref 'HEAD': Unable to lock")
 
     wt_dir = tmp_path / "worktree"
@@ -2659,7 +2660,7 @@ def test_commit_and_push_azure_provider(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
 
     run_calls = []
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         run_calls.append(list(args))
         result = MagicMock()
         cmd = " ".join(args)
@@ -2701,7 +2702,7 @@ def test_fast_forward_worktree_noop_when_current(tmp_path, monkeypatch):
     def fake_log(msg):
         log_calls.append(msg)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         cmd = " ".join(args)
         if "rev-parse" in cmd:
@@ -2734,7 +2735,7 @@ def test_fast_forward_worktree_advances_when_behind(tmp_path, monkeypatch):
         log_calls.append(msg)
 
     call_count = [0]
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         result = MagicMock()
         " ".join(args)
@@ -2779,7 +2780,7 @@ def test_fast_forward_worktree_warns_on_conflict(tmp_path, monkeypatch):
         log_calls.append(msg)
 
     call_count = [0]
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         call_count[0] += 1
         result = MagicMock()
         " ".join(args)
@@ -2827,7 +2828,7 @@ def test_sync_branch_fetch_failure_does_not_raise(tmp_path, monkeypatch):
     wt_dir = tmp_path / "wt"
     wt_dir.mkdir()
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         result = MagicMock()
         result.returncode = 0
         result.stdout = ""
@@ -2879,7 +2880,7 @@ def _purge_fake_run(present_branches, dirty_issue_dirs=frozenset(), fetch_ok=Tru
     """
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         result = MagicMock()
         result.returncode = 0
@@ -2920,7 +2921,7 @@ def test_fetch_prune_issues_prune(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -3056,7 +3057,7 @@ def test_remote_branch_exists_true(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -3074,7 +3075,7 @@ def test_remote_branch_exists_false(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         return MagicMock(returncode=1, stdout="", stderr="")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -3090,7 +3091,7 @@ def test_remote_branch_exists_on_true(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         return MagicMock(returncode=0, stdout="cad33b\trefs/heads/master\n", stderr="")
 
@@ -3110,7 +3111,7 @@ def test_remote_branch_exists_on_false_when_absent(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         return MagicMock(returncode=0, stdout="", stderr="")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -3124,7 +3125,7 @@ def test_remote_branch_exists_on_false_on_error(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         return MagicMock(returncode=128, stdout="", stderr="fatal: no origin")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -3138,7 +3139,7 @@ def test_remote_default_branch_parses_symref(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         assert "--symref" in args and "HEAD" in args
         return MagicMock(
             returncode=0,
@@ -3157,7 +3158,7 @@ def test_remote_default_branch_none_on_failure(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         return MagicMock(returncode=128, stdout="", stderr="")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -3171,7 +3172,7 @@ def test_remote_default_branch_none_without_symref_line(tmp_path, monkeypatch):
     import autoswe.vcs.worktree as wt
     monkeypatch.setattr(wt, "AUTOSWE_DIR", tmp_path)
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         return MagicMock(returncode=0, stdout="cad33b\tHEAD\n", stderr="")
 
     with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
@@ -3187,7 +3188,7 @@ def test_remove_worktree_removes_dir_and_branch(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -3253,7 +3254,7 @@ def test_purge_gone_branches_noop_without_main(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -3316,7 +3317,7 @@ def test_purge_gone_branches_noop_on_fetch_failure(tmp_path, monkeypatch):
     wt_dir = tmp_path / "worktrees" / "o_r" / "issue-5"
     calls = []
 
-    def fake_run(args, cwd=None, check=True):
+    def fake_run(args, cwd=None, check=True, env=None):
         calls.append(list(args))
         cmd = " ".join(str(a) for a in args)
         if "fetch" in cmd and "--prune" in cmd:
@@ -3351,3 +3352,174 @@ def test_purge_gone_branches_purges_multiple_but_ignores_main_dir(tmp_path, monk
 
     assert sorted(purged) == ["autoswe/issue-3", "autoswe/issue-9"]
     assert main.exists(), "_main must survive the purge"
+
+
+# ---------------------------------------------------------------------------
+# Auth header splitting & no-PAT-in-argv tests
+# ---------------------------------------------------------------------------
+
+
+def test_split_url_auth_github_https():
+    import base64
+
+    from autoswe.vcs.worktree import _split_url_auth
+
+    token = "ghp_super_secret_token_123"
+    clean, env = _split_url_auth(f"https://x-access-token:{token}@github.com/org/repo.git")
+    assert clean == "https://github.com/org/repo.git"
+    assert token not in clean
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    expected_basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_basic}"
+
+
+def test_split_url_auth_azure_devops_percent_encoded():
+    import base64
+
+    from autoswe.vcs.worktree import _split_url_auth
+
+    raw_pat = "pat+with/special=chars%20!"
+    encoded_pat = "pat%2Bwith%2Fspecial%3Dchars%2520%21"
+    clean, env = _split_url_auth(
+        f"https://org:{encoded_pat}@dev.azure.com/org/proj/_git/repo"
+    )
+    assert clean == "https://dev.azure.com/org/proj/_git/repo"
+    assert encoded_pat not in clean
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://dev.azure.com/.extraheader"
+    expected_basic = base64.b64encode(f"org:{raw_pat}".encode()).decode("ascii")
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_basic}"
+
+
+def test_split_url_auth_ipv6_with_port():
+    import base64
+
+    from autoswe.vcs.worktree import _split_url_auth
+
+    clean, env = _split_url_auth("http://user:pw@[::1]:8443/org/repo.git")
+    assert clean == "http://[::1]:8443/org/repo.git"
+    assert env["GIT_CONFIG_KEY_0"] == "http.http://[::1]:8443/.extraheader"
+    expected_basic = base64.b64encode(b"user:pw").decode("ascii")
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_basic}"
+
+
+def test_split_url_auth_passthrough_for_file_and_unauthenticated():
+    from autoswe.vcs.worktree import _split_url_auth
+
+    for url in ("file:///tmp/repo.git", "https://github.com/org/repo.git", "git@github.com:org/repo.git"):
+        clean, env = _split_url_auth(url)
+        assert clean == url
+        assert env == {}
+
+
+def test_ensure_clone_fresh_and_reuse_keep_pat_out_of_argv(tmp_path, monkeypatch):
+    import autoswe.vcs.worktree as wt_mod
+
+    monkeypatch.setattr(wt_mod, "AUTOSWE_DIR", tmp_path)
+    secret = "ghp_never_in_argv_999"
+    calls = []
+
+    def fake_run(args, cwd=None, check=True, env=None):
+        calls.append((list(args), env))
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = "origin/main\n" if "symbolic-ref" in args else ""
+        res.stderr = ""
+        return res
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        wt_mod.ensure_clone("o", "r", secret, _cfg(), base_branch="main")
+
+    clone_args, clone_env = next((a, e) for a, e in calls if "clone" in a)
+    assert all(secret not in str(a) for a in clone_args)
+    assert clone_env["GIT_CONFIG_COUNT"] == "1"
+    assert clone_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+
+    # Now reuse path: create _main and ensure set-url strips PAT and fetch has auth_env
+    main = wt_mod.main_clone_path("o", "r", _cfg())
+    main.mkdir(parents=True, exist_ok=True)
+    calls.clear()
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        wt_mod.ensure_clone("o", "r", secret, _cfg(), base_branch="main")
+
+    set_url_args, _ = next((a, e) for a, e in calls if "set-url" in a)
+    assert all(secret not in str(a) for a in set_url_args)
+    fetch_args, fetch_env = next((a, e) for a, e in calls if "fetch" in a)
+    assert fetch_env["GIT_CONFIG_COUNT"] == "1"
+    assert fetch_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+
+
+def test_get_remote_branch_sha_keeps_pat_out_of_argv():
+    import autoswe.vcs.worktree as wt_mod
+
+    secret = "ghp_ls_remote_secret_456"
+    captured = {}
+
+    def fake_subprocess_run(args, **kwargs):
+        captured["args"] = list(args)
+        captured["env"] = kwargs.get("env") or {}
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = "abcdef123456\trefs/heads/main\n"
+        return res
+
+    with patch("autoswe.vcs.worktree.subprocess.run", side_effect=fake_subprocess_run):
+        sha = wt_mod.get_remote_branch_sha("o", "r", "main", secret)
+
+    assert sha == "abcdef123456"
+    assert all(secret not in str(a) for a in captured["args"])
+    assert captured["env"]["GIT_CONFIG_COUNT"] == "1"
+    assert captured["env"]["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_commit_and_push_passes_auth_env_with_token(tmp_path):
+    import autoswe.vcs.worktree as wt_mod
+
+    secret = "ghp_commit_push_secret_789"
+    calls = []
+
+    def fake_run(args, cwd=None, check=True, env=None):
+        calls.append((list(args), env))
+        res = MagicMock()
+        res.returncode = 1 if tuple(args[-3:]) == ("diff", "--cached", "--quiet") else 0
+        res.stdout = "abc123\n" if "rev-parse" in args else ""
+        res.stderr = ""
+        return res
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        result = wt_mod.commit_and_push(
+            tmp_path, "o", "r", 1, "fix", token=secret,
+        )
+
+    assert result["committed"] is True
+    fetch_env = next(e for a, e in calls if "fetch" in a)
+    push_env = next(e for a, e in calls if "push" in a)
+    assert fetch_env["GIT_CONFIG_COUNT"] == "1"
+    assert push_env["GIT_CONFIG_COUNT"] == "1"
+
+
+def test_sync_branch_passes_auth_env_with_token(tmp_path):
+    import autoswe.vcs.worktree as wt_mod
+
+    secret = "ghp_sync_branch_secret_321"
+    calls = []
+
+    def fake_run(args, cwd=None, check=True, env=None):
+        calls.append((list(args), env))
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = "abc123\n" if "rev-parse" in args else ""
+        res.stderr = ""
+        return res
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        result = wt_mod.sync_branch(
+            tmp_path, "o", "r", 1, "main", token=secret,
+        )
+
+    assert result["synced"] is True
+    fetch_env = next(e for a, e in calls if "fetch" in a)
+    push_env = next(e for a, e in calls if "push" in a)
+    assert fetch_env["GIT_CONFIG_COUNT"] == "1"
+    assert push_env["GIT_CONFIG_COUNT"] == "1"

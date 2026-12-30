@@ -153,7 +153,7 @@ def _sync_gate(
             default_branch=base_branch, pull_strategy="reset", push_new=True,
         )
 
-    result = worktree_mod.sync_branch(wt, owner, repo, issue_num, base_branch, provider, cfg)
+    result = worktree_mod.sync_branch(wt, owner, repo, issue_num, base_branch, provider, cfg, token=token)
     log(f"[PR_GATE] {task.get('id')} sync synced={result.get('synced')} conflict={result.get('conflict')}")
 
     if result.get("synced"):
