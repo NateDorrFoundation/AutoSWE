@@ -49,7 +49,7 @@ A label is never a steering input (`labels.md`).
 
 ## `MAX_CONCURRENT` PID-File Gate
 
-Dispatch ownership uses a stable per-slug `.lock` file plus a `.pid` file in `running/`. The lock is held for the dispatch lifetime, including the interval before PID publication; repo scans include lock-only files so that interval remains mutually exclusive. Stale PID files (dead processes) are auto-cleaned only while holding the slug lock. A persistent `.lock` file with no held lock is not itself an active dispatch.
+Dispatch ownership uses a stable per-slug `.lock` file plus a `.pid` file in `running/`. The lock is held for the dispatch lifetime, including the interval before PID publication; repo scans include lock-only files so that interval remains mutually exclusive. Stale PID files (dead processes) are auto-cleaned only while holding the slug lock. PID probe errors other than a confirmed missing process fail closed as active/unverifiable rather than permitting cleanup. A persistent `.lock` file with no held lock is not itself an active dispatch.
 
 PID publication uses a complete temporary file followed by atomic rename and never replaces a live PID. A dispatch that cannot acquire ownership returns without running and is not counted as processed. The dispatch entry is persisted before the owned PID/lock is released, including the error transition, so a new poller cannot observe a stale pre-dispatch snapshot after the lock disappears. If persistence fails, the PID and lock are left for orphan recovery rather than unsafe release.
 

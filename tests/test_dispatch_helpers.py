@@ -46,6 +46,21 @@ def test_is_pid_alive_returns_false_for_negative_pid():
     assert _is_pid_alive(0) is False
 
 
+def test_pid_probe_error_fails_closed_without_cleanup(running_dir, monkeypatch):
+    """An EPERM probe must not make a live PID look stale and removable."""
+    import autoswe.orch.loop as loop_mod
+
+    pid_path = running_dir / "gh_o_r_1.pid"
+    pid_path.write_text("12345")
+
+    def deny_probe(pid, sig):
+        raise PermissionError("simulated EPERM")
+
+    monkeypatch.setattr(loop_mod.os, "kill", deny_probe)
+    assert loop_mod._is_task_running("gh:o_r_1") is True
+    assert pid_path.read_text() == "12345"
+
+
 # ---------------------------------------------------------------------------
 # _is_repo_locked
 # ---------------------------------------------------------------------------

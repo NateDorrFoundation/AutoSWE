@@ -10,6 +10,7 @@ Batch 10 — Queue store invariants & corruption recovery:
 """
 import json
 import threading
+from copy import deepcopy
 
 from autoswe.core.queue_store import (
     LockedQueue,
@@ -603,6 +604,25 @@ class TestQueuePruneEdgeCases:
         assert saved["title"] == "concurrent title"
         assert saved["last_synced"] == "new"
         assert saved["bot_comment_ids"] == [1, 2]
+
+    def test_cycle_baseline_preserves_concurrent_deletion(
+        self, isolated_autoswe_dir,
+    ):
+        slug = "gh:owner_repo_1"
+        with LockedQueue() as lq:
+            lq.queue[slug] = {
+                "id": slug, "autoswe_status": "planned", "title": "original",
+            }
+
+        baseline = load_queue()
+        patch = deepcopy(baseline)
+        patch[slug]["title"] = "stale title"
+
+        with LockedQueue() as lq:
+            del lq.queue[slug]
+
+        save_queue(patch, baseline=baseline)
+        assert slug not in load_queue()
 
     def test_cycle_baseline_preserves_concurrent_creation(
         self, isolated_autoswe_dir,

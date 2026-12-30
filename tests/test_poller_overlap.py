@@ -343,3 +343,43 @@ def test_cycle_baseline_protects_active_entry_and_merges_other_changes(
     assert saved[other]["autoswe_status"] == "fixed"
     assert saved[other]["last_synced"] == "new"
     assert saved[other]["bot_comment_ids"] == [1, 2]
+
+
+def test_dispatch_baseline_refresh_preserves_concurrent_fields(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.unlink()
+    with LockedQueue() as lq:
+        lq.queue[SLUG]["title"] = "original"
+
+    tracker = _Tracker()
+    _install_fakes(monkeypatch, tracker, _api_state("fixing"))
+    monkeypatch.setattr(
+        loop_mod, "decide", lambda world: Action(kind="fix", slug=SLUG),
+    )
+
+    real_save_queue = loop_mod.save_queue
+    injected = []
+
+    def save_and_concurrent_write(queue_patch, **kwargs):
+        real_save_queue(queue_patch, **kwargs)
+        if not injected:
+            injected.append(True)
+            # This is the small window between the dispatch save and its
+            # baseline refresh: another writer commits a field update.
+            with LockedQueue() as lq:
+                lq.queue[SLUG]["title"] = "concurrent title"
+
+    monkeypatch.setattr(loop_mod, "save_queue", save_and_concurrent_write)
+
+    def dispatch(pt, action, tracker, repo_cfg, provider, cfg, queue, now_iso, **kwargs):
+        queue[SLUG]["autoswe_status"] = "fixing"
+        kwargs["persist_callback"](queue[SLUG])
+        return True
+
+    monkeypatch.setattr(loop_mod, "_dispatch_task", dispatch)
+    loop_mod.poll(_cfg(tmp_path), mode="full", repo_filter="owner/repo")
+
+    assert injected == [True]
+    assert load_queue()[SLUG]["title"] == "concurrent title"

@@ -87,7 +87,9 @@ def save_queue(
 
     If a slug is absent from a supplied baseline but exists on disk now, its
     creation is concurrent.  With no baseline fields to compare safely, the
-    fresh on-disk entry is preserved instead of overwritten wholesale.
+    fresh on-disk entry is preserved instead of overwritten wholesale.  If a
+    baseline entry was concurrently deleted, a changed stale snapshot does not
+    recreate it.
 
     A changed field is overwritten only while the fresh on-disk value still
     matches its baseline.  Fields absent from a legacy baseline are added only
@@ -105,6 +107,7 @@ def save_queue(
             if slug in protected:
                 continue
 
+            on_disk_missing = slug not in lq.queue
             on_disk = lq.queue.get(slug)
             base = (
                 baseline.get(slug, _MISSING)
@@ -119,6 +122,12 @@ def save_queue(
 
             if baseline is None:
                 # Backwards-compatible behavior for direct save_queue users.
+                merged = dict(entry)
+            elif on_disk_missing:
+                if base is not _MISSING:
+                    # The entry was deleted after the cycle snapshot.  Do not
+                    # resurrect it from a stale in-memory patch.
+                    continue
                 merged = dict(entry)
             elif on_disk is None:
                 merged = dict(entry)

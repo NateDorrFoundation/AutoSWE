@@ -231,8 +231,12 @@ def _is_pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except (ProcessLookupError, OSError):
+    except ProcessLookupError:
         return False
+    except OSError:
+        # EPERM and other probe errors do not prove that the process is
+        # gone.  Treat them as live so PID cleanup/dispatch fails closed.
+        return True
 
 
 @dataclass
@@ -1200,9 +1204,16 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
             dbg.error("queue baseline refresh failed for %s: %s", slug, e, exc_info=True)
             return
         if slug in fresh_queue:
-            queue_baseline[slug] = deepcopy(fresh_queue[slug])
+            fresh_entry = deepcopy(fresh_queue[slug])
+            queue_baseline[slug] = fresh_entry
+            # Keep the cycle snapshot aligned with the durable entry.  If we
+            # advance only the baseline, a later merge can mistake fields
+            # won by a concurrent writer for stale caller changes and write
+            # them back over that writer's update.
+            queue[slug] = deepcopy(fresh_entry)
         else:
             queue_baseline.pop(slug, None)
+            queue.pop(slug, None)
 
     if run_actions and cfg.get("WORKTREE_DIR"):
         _recover_orphaned_worktrees(
