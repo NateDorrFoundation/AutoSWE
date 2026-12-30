@@ -32,6 +32,8 @@ Returns `(command, guidance, branch)` or `None`.
 | `--from <upstream> --into <downstream>` | `/catchup --from master --into develop` | `/catchup` only. `--from` is the branch merged in; `--into` is the branch the work branch is cut from and PR'd into. Both are stored on the task as `sync_from`/`sync_into`: flags override the stored pair, a bare `/catchup` reuses it, and flag order doesn't matter. Each name goes through the same validation as `--branch` |
 | `--direct` | `/catchup --from master --into develop --direct` | `/catchup` only. Reserved for a later phase (push the merge straight to `<downstream>` on a clean merge). Currently refused |
 
+`/sync` does not gain a new branch override. Its existing `--branch` parsing and `plan_branch` pinning rules are unchanged: a genuine pinned branch such as `docs` remains the sync base. For a bare `/sync` with stored `plan_branch=autoswe/issue-N`, the configured `base_branch` is used for that operation only without rewriting the stored value. An explicit `/sync --branch autoswe/issue-N` is refused before any git mutation.
+
 ### Regex Patterns
 
 - Command: `r"/(?:fix|plan|pr|retry|skip|sync|catchup|abort|review)"` (case-insensitive, at line start)

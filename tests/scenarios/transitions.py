@@ -879,6 +879,87 @@ TRANSITIONS: list[dict[str, Any]] = [
             "comment_contains": ["Completed with command", "commits ahead"],
         },
     },
+    {
+        "name": "sync_stored_self_branch_falls_back",
+        "description": "Bare /sync with stored self plan_branch merges the configured base and preserves stored state",
+        "start": {
+            "issue": {"body": "Fix needed.\n\n/sync"},
+            "labels": ["autoswe:planned"],
+            "comments": [
+                {
+                    "body": "## Plan\n\n1. Fix the thing\n\n<!-- autoswe-bot -->",
+                    "created_at": "2026-01-01T01:00:00Z",
+                    "author_association": "OWNER",
+                    "user": {"login": "owner", "id": 1, "type": "User"},
+                },
+                {
+                    "body": "/sync",
+                    "created_at": "2026-01-01T03:00:00Z",
+                    "author_association": "OWNER",
+                    "user": {"login": "owner", "id": 1, "type": "User"},
+                },
+            ],
+            "queue_task": {
+                "id": "gh:owner_repo_42",
+                "owner": "owner", "repo": "repo", "issue_number": 42,
+                "title": "Test issue", "body": "Fix needed.",
+                "autoswe_status": "planned",
+                "session_id": "s-plan-42",
+                "plan_branch": "autoswe/issue-42",
+                "base_branch": "main",
+                "attempt_count": 1,
+                "first_dispatched_at": None,
+                "provider": "github",
+            },
+        },
+        "git_calls": ["create_worktree", "sync_branch"],
+        "expect": {
+            "label_after": "autoswe:synced",
+            "autoswe_status": "synced",
+            "plan_branch": "autoswe/issue-42",
+            "comment_contains": ["Completed with command", "origin/main"],
+        },
+    },
+    {
+        "name": "sync_explicit_self_branch_refused",
+        "description": "Explicit /sync --branch equal to the work branch fails before git mutations",
+        "start": {
+            "issue": {"body": "Fix needed.\n\n/sync --branch autoswe/issue-42"},
+            "labels": ["autoswe:planned"],
+            "comments": [
+                {
+                    "body": "## Plan\n\n1. Fix the thing\n\n<!-- autoswe-bot -->",
+                    "created_at": "2026-01-01T01:00:00Z",
+                    "author_association": "OWNER",
+                    "user": {"login": "owner", "id": 1, "type": "User"},
+                },
+                {
+                    "body": "/sync --branch autoswe/issue-42",
+                    "created_at": "2026-01-01T03:00:00Z",
+                    "author_association": "OWNER",
+                    "user": {"login": "owner", "id": 1, "type": "User"},
+                },
+            ],
+            "queue_task": {
+                "id": "gh:owner_repo_42",
+                "owner": "owner", "repo": "repo", "issue_number": 42,
+                "title": "Test issue", "body": "Fix needed.",
+                "autoswe_status": "planned",
+                "session_id": "s-plan-42",
+                "plan_branch": "docs",
+                "base_branch": "main",
+                "attempt_count": 1,
+                "first_dispatched_at": None,
+                "provider": "github",
+            },
+        },
+        "expect": {
+            "autoswe_status": "failed",
+            "no_git_calls": True,
+            "no_claude_calls": True,
+            "comment_contains": ["Failed:", "refusing to sync autoswe/issue-42 into itself"],
+        },
+    },
     # ---- Guard transitions ----
     {
         "name": "attempt_count_resets_from_plan_ready",

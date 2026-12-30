@@ -1058,6 +1058,25 @@ def test_sync_branch_returns_dict(tmp_path, monkeypatch):
     assert not any("push" in " ".join(c) and "--force" in " ".join(c) for c in run_calls)
 
 
+@pytest.mark.parametrize("strategy", ["merge", "rebase"])
+def test_sync_branch_rejects_self_target_before_git(tmp_path, strategy):
+    """Both sync strategies fail closed before checking or changing git state."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    with patch("autoswe.vcs.worktree._run") as mock_run:
+        from autoswe.vcs.worktree import sync_branch
+        result = sync_branch(
+            wt, "o", "r", 1, "autoswe/issue-1",
+            cfg={"SYNC_STRATEGY": strategy},
+        )
+
+    assert result["synced"] is False
+    assert result["conflict"] is False
+    assert result["branch"] == "autoswe/issue-1"
+    assert "into itself" in result["error"]
+    mock_run.assert_not_called()
+
+
 def test_sync_branch_counts_ahead_commits(tmp_path, monkeypatch):
     """sync_branch should count commits ahead of base branch."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
