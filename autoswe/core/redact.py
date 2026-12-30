@@ -8,12 +8,20 @@ from __future__ import annotations
 import os
 import re
 
+_TOKEN_RE = re.compile(r"(?:[A-Za-z]:)?[\\/][^\s'\"]*")
+
 
 def _worktree_leaf() -> str:
     """Return the leaf directory name used for worktree storage."""
-    worktree_dir = os.environ.get("WORKTREE_DIR", "worktrees")
+    worktree_dir = os.environ.get("WORKTREE_DIR")
+    if not worktree_dir:
+        # Lazy import avoids import-order cycles with config.py.
+        from autoswe.core.config import load_config
+
+        worktree_dir = load_config().get("WORKTREE_DIR") or "worktrees"
     if worktree_dir.startswith("/") or (len(worktree_dir) > 1 and worktree_dir[1] == ":"):
-        return worktree_dir.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        leaf = worktree_dir.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        return leaf or "worktrees"
     return worktree_dir
 
 
@@ -25,25 +33,36 @@ def redact_worktree_paths(text: str) -> str:
     preserving the relative tail after the leaf for readability.
 
     The ``leaf`` is derived from the ``WORKTREE_DIR`` environment variable
-    (basename if absolute, else the value itself).
+    (falling back to ``config/autoswe.env``, then ``"worktrees"``; basename
+    if absolute, else the value itself).
 
     Idempotent: text already carrying a ``".../`` prefix will not re-match.
     No-op when the text contains no worktree paths.
     """
     leaf = _worktree_leaf()
+    if not leaf or leaf not in text:
+        return text
 
-    # Build pattern: optional drive + one or more path segments + leaf + tail
-    # Path segments are separator + non-whitespace/non-quote chars.
-    _seg = r"[\\/][^\s'\"]*"
-    _sep = r"[\\/]"
+    leaf_re = re.compile(rf"[\\/]{re.escape(leaf)}(?=[\\/])")
 
-    pat = (
-        r"(?:[A-Za-z]:)?"
-        r"(?:" + _seg + r")+"
-        + _sep + r"(?:" + re.escape(leaf) + r")"
-        r"(" + _seg + r"(" + _seg + r")*)"
-    )
-    return re.sub(pat, lambda m: f".../{leaf}{m.group(1)}", text)
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        first_slash = token.find("/")
+        first_backslash = token.find("\\")
+        if first_slash == -1:
+            first_sep = first_backslash
+        elif first_backslash == -1:
+            first_sep = first_slash
+        else:
+            first_sep = min(first_slash, first_backslash)
+        if first_sep == -1:
+            return token
+        m = leaf_re.search(token[first_sep + 1:])
+        if m is None:
+            return token
+        return f".../{leaf}{token[first_sep + 1 + m.end():]}"
+
+    return _TOKEN_RE.sub(_replace, text)
 
 
 def redact_outbound(text: str) -> str:
