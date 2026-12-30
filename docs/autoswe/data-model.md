@@ -347,11 +347,11 @@ class PRResult:
 
 ### `running/{slug_to_filename(slug)}.pid`
 
-One line: the process PID. A complete temporary file is atomically renamed into place while the per-slug `.lock` is held; the PID is never overwritten while live. The dispatch entry is saved before the owned PID/lock is released, so the lock remains authoritative through the terminal/error queue transition. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`); stale PID files (dead processes) are auto-cleaned only under the stable lock. A live PID or held/unverifiable lock defers its slug for the rest of a regular poll cycle, and normal reconciliation resumes after the worker saves and releases it.
+One line: the process PID. A complete temporary file is atomically renamed into place while the per-slug `.lock` is held; the PID is never overwritten while live. The dispatch entry is saved before the owned PID/lock is released, so the lock remains authoritative through the terminal/error queue transition. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`); stale PID files (dead processes) are auto-cleaned only under the stable lock during recovery or ownership cleanup. Poll-side inspection is non-destructive so the recovery pass can still observe stale PIDs. A live PID or held/unverifiable lock defers its slug for the rest of a regular poll cycle, and normal reconciliation resumes after the worker saves and releases it.
 
 ### `running/{slug_to_filename(slug)}.lock`
 
-OS-backed per-slug lifetime lock shared by dispatch, reconciliation, repo-lock checks, and orphan recovery. It is acquired before PID inspection/creation and remains held through recovery and the final freshness-checked queue save. Lock files are deliberately left in place after release; their existence alone does not mean a dispatch is active, but a held lock also covers the empty-PID interval before atomic publication.
+OS-backed per-slug lifetime lock shared by dispatch, reconciliation, repo-lock checks, and orphan recovery. It is acquired before PID inspection/creation and remains held through recovery and, for every changed or externally written slug, final freshness validation and queue persistence. Lock files are deliberately left in place after release; their existence alone does not mean a dispatch is active, but a held lock also covers the empty-PID interval before atomic publication.
 
 ### `running/{slug_to_filename(slug)}.done`
 

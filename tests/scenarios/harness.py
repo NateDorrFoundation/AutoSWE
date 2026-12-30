@@ -214,7 +214,7 @@ class _PatchManager:
 
         orig_is_task_running = loop_mod._is_task_running
         if force:
-            loop_mod._is_task_running = lambda slug: True
+            loop_mod._is_task_running = lambda slug, **kwargs: True
 
         def restore():
             loop_mod._is_task_running = orig_is_task_running

@@ -284,12 +284,16 @@ def _acquire_pid_lock(stem: str):
     return lock_file
 
 
-def _pid_state_under_lock(stem: str) -> tuple[str, int | None]:
+def _pid_state_under_lock(
+    stem: str, *, cleanup: bool = True,
+) -> tuple[str, int | None]:
     """Inspect a PID while its stable lock is held.
 
     Returns ``(state, pid)`` where state is ``missing``, ``running``,
     ``stale``, or ``unknown``.  Stale/corrupt files are removed only while
-    the owner of the stable lock holds it; unknown I/O states fail closed.
+    the owner of the stable lock holds it and ``cleanup`` is true; unknown
+    I/O states fail closed.  Poll-side inspection uses ``cleanup=False`` so
+    orphan recovery can still observe the stale PID later in the cycle.
     """
     pid_path = RUNNING_DIR / f"{stem}.pid"
     try:
@@ -301,21 +305,23 @@ def _pid_state_under_lock(stem: str) -> tuple[str, int | None]:
     try:
         pid = int(raw)
     except ValueError:
-        try:
-            pid_path.unlink(missing_ok=True)
-        except OSError:
-            return "unknown", None
+        if cleanup:
+            try:
+                pid_path.unlink(missing_ok=True)
+            except OSError:
+                return "unknown", None
         return "stale", None
     if _is_pid_alive(pid):
         return "running", pid
-    try:
-        pid_path.unlink(missing_ok=True)
-    except OSError:
-        return "unknown", pid
+    if cleanup:
+        try:
+            pid_path.unlink(missing_ok=True)
+        except OSError:
+            return "unknown", pid
     return "stale", pid
 
 
-def _is_task_running(slug: str) -> bool:
+def _is_task_running(slug: str, *, cleanup: bool = True) -> bool:
     """Check whether a task has a live dispatch or an unverifiable lock."""
     stem = slug_to_filename(slug)
     if stem in _ACTIVE_DISPATCH_LOCKS:
@@ -328,7 +334,7 @@ def _is_task_running(slug: str) -> bool:
         # not proof that the slug is free.  Defer rather than risk a race.
         return True
     try:
-        state, _ = _pid_state_under_lock(stem)
+        state, _ = _pid_state_under_lock(stem, cleanup=cleanup)
         return state in ("running", "unknown")
     finally:
         _release_pid_lock(lock_file)
@@ -377,6 +383,7 @@ def _is_repo_locked(
     provider: str,
     *,
     ignore_stem: str | None = None,
+    cleanup: bool = True,
 ) -> str | None:
     """Return a live/unverifiable dispatch stem in this repo, if any.
 
@@ -402,7 +409,7 @@ def _is_repo_locked(
         if lock_file is None:
             return stem
         try:
-            state, _ = _pid_state_under_lock(stem)
+            state, _ = _pid_state_under_lock(stem, cleanup=cleanup)
             if state in ("running", "unknown"):
                 return stem
         finally:
@@ -428,7 +435,7 @@ def _acquire_dispatch_pid(
     # Preserve the existing test/operator seam and avoid needless lock setup
     # for an already-known live owner.  The locked state/freshness checks below
     # remain authoritative for races after this early observation.
-    if _is_task_running(slug):
+    if _is_task_running(slug, cleanup=False):
         return None
     lock_file = _acquire_pid_lock(stem)
     if lock_file is None:
@@ -436,15 +443,17 @@ def _acquire_dispatch_pid(
     registered = False
     try:
         locked_by = _is_repo_locked(
-            owner, repo, provider, ignore_stem=stem,
+            owner, repo, provider, ignore_stem=stem, cleanup=False,
         )
         if locked_by:
             log(f"[DISPATCH] {slug} skipped — repo in use by {locked_by}")
             return None
 
-        state, _ = _pid_state_under_lock(stem)
-        if state in ("running", "unknown"):
-            log(f"[DISPATCH] {slug} skipped — dispatch lock is already held")
+        state, _ = _pid_state_under_lock(stem, cleanup=False)
+        if state in ("running", "unknown", "stale"):
+            # Leave a stale PID for orphan recovery instead of cleaning it
+            # and dispatching over an interrupted worker's worktree.
+            log(f"[DISPATCH] {slug} skipped — dispatch lock needs recovery")
             return None
 
         if expected_entry is not _NO_EXPECTED_ENTRY:
@@ -499,7 +508,7 @@ def _reconciliation_allowed(slug: str, baseline: dict):
         yield False
         return
     try:
-        state, _ = _pid_state_under_lock(stem)
+        state, _ = _pid_state_under_lock(stem, cleanup=False)
         if state != "missing":
             # Running, stale, or unknown ownership all require a later cycle;
             # never reconcile from a snapshot that may belong to a worker.
@@ -1189,7 +1198,9 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # recovery: a targeted worker can finish and release its PID during recovery,
     # but this cycle still holds a stale queue snapshot and must not reconcile
     # that slug afterward.
-    deferred_slugs = {slug for slug in queue if _is_task_running(slug)}
+    deferred_slugs = {
+        slug for slug in queue if _is_task_running(slug, cleanup=False)
+    }
     queue_baseline = deepcopy(queue)
     # Slugs that dispatched or performed a guarded external write need a
     # second freshness check before the final queue save.  The baseline is
@@ -1223,7 +1234,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     def defer_if_running(slug: str) -> bool:
         if slug in deferred_slugs:
             return True
-        if _is_task_running(slug):
+        if _is_task_running(slug, cleanup=False):
             deferred_slugs.add(slug)
             log(f"[DISPATCH] {slug} has an active dispatch; deferring for this cycle")
             return True
@@ -1394,7 +1405,9 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 log(f"[DISPATCH] {slug} already dispatched this cycle — skipping")
                 continue
 
-            repo_locked_by = _is_repo_locked(owner, repo, provider)
+            repo_locked_by = _is_repo_locked(
+                owner, repo, provider, cleanup=False,
+            )
             if repo_locked_by:
                 log(f"[DISPATCH] {slug} skipped — repo in use by {repo_locked_by}")
                 continue
@@ -1690,7 +1703,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                     te = queue[slug]
                     if te["owner"] != owner or te["repo"] != repo:
                         continue
-                    if slug in deferred_slugs or _is_task_running(slug):
+                    if slug in deferred_slugs or _is_task_running(slug, cleanup=False):
                         in_flight.add(te["issue_number"])
                 purged = purge_gone_branches(
                     owner, repo, cfg, provider=provider,
@@ -1711,14 +1724,19 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # Re-takes the exclusive lock and merges the patch over the on-disk state
     # (issue #173 F-12): the lock was released before dispatch so agent runs
     # never held it, so this is the single write point.
-    protected_slugs = deferred_slugs | {
-        slug for slug in queue if _is_task_running(slug)
+    protected_slugs = set(deferred_slugs)
+    changed_slugs = {
+        slug
+        for slug, entry in queue.items()
+        if slug not in queue_baseline or entry != queue_baseline[slug]
     }
-    # Recheck every slug that dispatched or performed a guarded write.  Hold
-    # each successfully acquired slug lock through save_queue(): a targeted
-    # worker cannot start after this final freshness check and race the save.
+    # Hold every changed or externally written slug's lock through final
+    # freshness validation and save_queue().  Unchanged entries are skipped
+    # by save_queue(), so they do not need a lock.  Non-destructive PID
+    # inspection leaves stale ownership for the next recovery pass.
+    final_slugs = changed_slugs | freshness_slugs
     with contextlib.ExitStack() as stack:
-        for slug in freshness_slugs:
+        for slug in final_slugs:
             stem = slug_to_filename(slug)
             lock_file = _acquire_pid_lock(stem)
             if lock_file is None:
@@ -1726,7 +1744,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 continue
             stack.callback(_release_pid_lock, lock_file)
             try:
-                state, _ = _pid_state_under_lock(stem)
+                state, _ = _pid_state_under_lock(stem, cleanup=False)
                 fresh_queue = load_queue()
             except Exception as e:
                 dbg.error("final queue freshness check failed for %s: %s", slug, e, exc_info=True)

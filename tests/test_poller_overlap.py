@@ -383,3 +383,62 @@ def test_dispatch_baseline_refresh_preserves_concurrent_fields(
 
     assert injected == [True]
     assert load_queue()[SLUG]["title"] == "concurrent title"
+
+
+def test_full_poll_preserves_dead_pid_for_orphan_recovery(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.write_text("99999999")
+    with LockedQueue() as lq:
+        lq.queue[SLUG]["autoswe_status"] = "fixing"
+
+    tracker = _Tracker()
+    _install_fakes(monkeypatch, tracker, _api_state("fixing"))
+    cfg = _cfg(tmp_path)
+    cfg["WORKTREE_ORPHAN_POLICY"] = "log_only"
+
+    loop_mod.poll(cfg, mode="full", repo_filter="owner/repo")
+
+    # Recovery must still see the dead PID after the initial deferral scan,
+    # clear it, and reset the interrupted running state for the next dispatch.
+    assert load_queue()[SLUG]["autoswe_status"] == "pending"
+    assert not pid_path.exists()
+
+
+def test_final_save_excludes_worker_for_changed_slug(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.unlink()
+    tracker = _Tracker()
+    _install_fakes(monkeypatch, tracker, _api_state("planned"))
+
+    real_save_queue = loop_mod.save_queue
+    worker_lock_attempts = []
+
+    def save_with_targeted_worker(queue_patch, **kwargs):
+        if SLUG in queue_patch:
+            # Pause at the final save boundary and simulate a targeted worker
+            # trying to start after the regular poller's last PID sample.
+            lock = loop_mod._acquire_pid_lock(loop_mod.slug_to_filename(SLUG))
+            worker_lock_attempts.append(lock is not None)
+            if lock is not None:
+                pid_path.write_text(str(os.getpid()))
+                with LockedQueue() as lq:
+                    lq.queue[SLUG]["autoswe_status"] = "fixed"
+            try:
+                return real_save_queue(queue_patch, **kwargs)
+            finally:
+                if lock is not None:
+                    pid_path.unlink(missing_ok=True)
+                    loop_mod._release_pid_lock(lock)
+        return real_save_queue(queue_patch, **kwargs)
+
+    monkeypatch.setattr(loop_mod, "save_queue", save_with_targeted_worker)
+    loop_mod.poll(_cfg(tmp_path), mode="sync", repo_filter="owner/repo")
+
+    # The changed entry's lock must remain held through save_queue(), so the
+    # targeted worker cannot start in the validation/save window.
+    assert worker_lock_attempts == [False]
+    assert not pid_path.exists()
