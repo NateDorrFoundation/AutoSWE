@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -78,10 +79,22 @@ def worktree_path(owner: str, repo: str, issue_num: int, cfg: dict, provider: st
     return _repo_dir(owner, repo, cfg, provider) / f"issue-{issue_num}"
 
 
-def _run(args: list, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def _run(
+    args: list,
+    cwd: Path | None = None,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 120,
+) -> subprocess.CompletedProcess:
     if args and args[0] == "git":
         args = [args[0], "-c", "credential.helper=", *args[1:]]
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=check, **GIT_TEXT_ARGS)
+    run_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        args, cwd=cwd, capture_output=True, text=True, check=check,
+        env=run_env, timeout=timeout, **GIT_TEXT_ARGS,
+    )
 
 
 # Lines written to the shared repo-local git exclude. These keep build
@@ -292,7 +305,7 @@ def fetch_prune(main: Path) -> None:
     still exists on the remote. This is what makes :func:`remote_branch_exists`
     a cheap local check instead of a round-trip per branch.
     """
-    _run(["git", "-C", str(main), "fetch", "--prune", "origin"], check=False)
+    _run(["git", "-C", str(main), "fetch", "--prune", "origin"])
 
 
 def remote_branch_exists(main: Path, branch: str) -> bool:
@@ -745,7 +758,10 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
             _run(["git", "-C", str(wt), "commit", "--no-edit"])
             log("[WORKTREE] Completed in-progress merge")
         else:
-            _run(["git", "-C", str(wt), "rebase", "--continue"], check=False)
+            _run(
+                ["git", "-C", str(wt), "rebase", "--continue"],
+                env={"GIT_EDITOR": "true"}, check=True,
+            )
             log("[WORKTREE] Completed in-progress rebase")
 
     # Fetch latest remote state (keeps token current, picks up prior pushes)
@@ -798,17 +814,29 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
         shas = [s.split()[0] for s in ahead_lines if s.strip()]
         log(f"[WORKTREE] Detected {count} agent commit(s) on {branch}: {shas}")
         dbg.debug("WORKTREE: %d auto-commits from session — preserving trail", count)
+        # Stage any uncommitted/untracked changes before amending/pushing so
+        # edits made after the agent's last commit are never silently dropped.
+        _run([
+            "git", "-C", str(wt), "add", "-A",
+            ":(exclude)**/__pycache__/", ":(exclude)**/*.pyc", ":(exclude)**/.pytest_cache/",
+        ])
+        diff = _run(["git", "-C", str(wt), "diff", "--cached", "--quiet"], check=False)
         # If HEAD is a merge commit (e.g., from resolving pull-conflicts),
-        # skip the amend — push the merge commit as-is.
+        # skip the amend — create a new commit if there are staged changes, then push.
         parents_output = _run(["git", "-C", str(wt), "rev-list", "--parents", "-n", "1", "HEAD"]).stdout.strip().split()
         is_merge = len(parents_output) > 2  # commit hash + 2 or more parents
         if is_merge:
-            log("[WORKTREE] HEAD is a merge commit — pushing without amend")
+            if diff.returncode != 0:
+                _run(["git", "-C", str(wt), "commit", "-m", msg])
+                log(f"[WORKTREE] HEAD is a merge commit — committed staged changes on top on {branch}")
+            else:
+                log("[WORKTREE] HEAD is a merge commit — pushing without amend")
             _run(["git", "-C", str(wt), "push", "-f", "origin", branch])
         else:
-            # Reword the last commit to use the proper "Fixes #N" message,
-            # preserving all other auto-commits as individual commits.
-            _run(["git", "-C", str(wt), "commit", "--amend", "-m", msg, "--no-edit"])
+            # Reword the last commit (incorporating any newly staged edits) to
+            # use the proper "Fixes #N" message, preserving all other
+            # auto-commits as individual commits.
+            _run(["git", "-C", str(wt), "commit", "--amend", "-m", msg])
             log(f"[WORKTREE] Reworded last commit on {branch} ({count} commit(s) preserved)")
             _run(["git", "-C", str(wt), "push", "-f", "origin", branch])
             log(f"[WORKTREE] git push -f origin {branch}")
@@ -890,7 +918,10 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
             _run(["git", "-C", str(wt), "commit", "--no-edit"])
             log("[WORKTREE] Completed in-progress merge before sync")
         else:
-            _run(["git", "-C", str(wt), "rebase", "--continue"], check=False)
+            _run(
+                ["git", "-C", str(wt), "rebase", "--continue"],
+                env={"GIT_EDITOR": "true"}, check=True,
+            )
             log("[WORKTREE] Completed in-progress rebase before sync")
 
     # Fetch latest remote state

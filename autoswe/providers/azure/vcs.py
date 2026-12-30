@@ -169,7 +169,7 @@ class AzureVCS:
         """Return the full HTTPS clone URL with embedded PAT."""
         return (
             f"https://autoswe:{self._pat}@"
-            f"dev.azure.com/{self._org}/{self._project}/_git/{self._repo}"
+            f"dev.azure.com/{self._org_enc}/{self._project_enc}/_git/{self._repo_enc}"
         )
 
     def branch_name(self, issue_number: int) -> str:
@@ -186,10 +186,11 @@ class AzureVCS:
         so a re-dispatched ``/pr`` posts a consistent link (issue #252 follow-up:
         the idempotent "already exists" comment used to show the raw API URL).
         """
+        branch_enc = _encode_path_segment(branch)
         path = _ado_api_version(
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/git/repositories/"
             f"{self._repo_enc}/pullrequests"
-            f"?searchCriteria.sourceRefName=refs/heads/{branch}"
+            f"?searchCriteria.sourceRefName=refs/heads/{branch_enc}"
             f"&searchCriteria.status=active"
         )
         result = ado_get(path, self._pat)
@@ -213,7 +214,7 @@ class AzureVCS:
         """
         if not pr_id:
             return ""
-        return f"https://dev.azure.com/{self._org}/{self._project}/_git/{self._repo}/pullrequest/{pr_id}"
+        return f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_git/{self._repo_enc}/pullrequest/{pr_id}"
 
     def open_pull_request(
         self,
@@ -254,22 +255,58 @@ class AzureVCS:
     ) -> None:
         """Azure DevOps does not have an equivalent feature — no-op."""
 
-    def get_ci_status(self, branch: str, ref_sha: str | None = None) -> CIStatus:
-        """Return CI status from the most recent Azure Pipelines build for *branch*.
-
-        ``ref_sha`` pins the verdict to a specific commit via the build's
-        ``sourceVersion``: builds are queried by branch, not SHA, so when the
-        latest build's ``sourceVersion`` differs from *ref_sha* the verdict
-        is stale — it belongs to an older commit. Stale verdicts are reported
-        as ``state="pending", stale=True`` (a build for the requested commit
-        is presumably coming) rather than trusting the old result as green
-        or red. A stale *canceled* build therefore no longer blocks forever.
-        """
-        path = _ado_api_version(
+    def _builds_url(self, branch: str) -> str:
+        """Build the repo-scoped Azure Pipelines builds URL for *branch*."""
+        branch_enc = _encode_path_segment(branch)
+        repo_id = self.resolve_repo_id()
+        repo_filter = (
+            f"&repositoryId={_encode_path_segment(repo_id)}&repositoryType=TfsGit"
+            if repo_id else ""
+        )
+        return _ado_api_version(
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/build/builds"
-            f"?branchName=refs/heads/{branch}&statusFilter=all&$top=1"
+            f"?branchName=refs/heads/{branch_enc}{repo_filter}&statusFilter=all&$top=20"
             f"&queryOrder=queueTimeDescending"
         )
+
+    @staticmethod
+    def _latest_builds_per_pipeline(builds: list[dict]) -> list[dict]:
+        """Keep only the most recent build per pipeline definition."""
+        latest: list[dict] = []
+        seen: set = set()
+        for b in builds:
+            defn = b.get("definition") or {}
+            key = defn.get("id")
+            if key is None:
+                key = defn.get("name")
+            if key is None:
+                key = b.get("id")
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            latest.append(b)
+        return latest
+
+    def _build_url(self, build_id: int | str | None) -> str | None:
+        if not build_id:
+            return None
+        return (
+            f"https://dev.azure.com/{self._org_enc}/{self._project_enc}"
+            f"/_build/results?buildId={build_id}"
+        )
+
+    def get_ci_status(self, branch: str, ref_sha: str | None = None) -> CIStatus:
+        """Return aggregated CI status from the latest Azure Pipelines build per pipeline.
+
+        ``ref_sha`` pins the verdict to a specific commit via each build's
+        ``sourceVersion``: builds are queried by branch, not SHA, so when a
+        latest build's ``sourceVersion`` differs from *ref_sha* that build is
+        stale — it belongs to an older commit. If all latest builds are stale,
+        reports ``state="pending", stale=True`` rather than trusting old
+        results as green or red.
+        """
+        path = self._builds_url(branch)
         try:
             result = ado_get(path, self._pat)
         except Exception:
@@ -281,52 +318,91 @@ class AzureVCS:
         if not builds:
             return CIStatus(state="none", summary="no builds found")
 
-        latest = builds[0]
-        name = (latest.get("definition") or {}).get("name", "build")
-        status = latest.get("status")
-        build_result = latest.get("result")
-        # sourceVersion is the build's commit; keep it verbatim for display
-        # and only compare case-insensitively (Azure shas are lowercase but
-        # a caller may pass a mixed-case ref).
-        source_version = latest.get("sourceVersion") or None
-        build_id = latest.get("id")
-        build_url = (
-            f"https://dev.azure.com/{self._org}/{self._project}"
-            f"/_build/results?buildId={build_id}"
-        ) if build_id else None
+        latest_builds = self._latest_builds_per_pipeline(builds)
 
-        # Staleness: the latest build ran on a different commit than the
-        # one requested. No claim when ref_sha is absent or the build
-        # payload has no sourceVersion (older pipelines omit it).
-        if (
-            ref_sha
-            and source_version
-            and source_version.lower() != str(ref_sha).lower()
-        ):
+        def _is_stale(b: dict) -> bool:
+            sv = b.get("sourceVersion") or None
+            return bool(ref_sha and sv and sv.lower() != str(ref_sha).lower())
+
+        fresh = [b for b in latest_builds if not _is_stale(b)]
+        if not fresh:
+            first = latest_builds[0]
+            name = (first.get("definition") or {}).get("name", "build")
+            source_version = first.get("sourceVersion") or None
+            build_url = self._build_url(first.get("id"))
             return CIStatus(
                 state="pending", stale=True, head_sha=source_version,
-                url=build_url, total=1, pending_count=0,
+                url=build_url, total=len(latest_builds), pending_count=0,
                 summary=f"build '{name}' predates branch head (stale)",
             )
 
-        if status in _PENDING_STATUSES:
-            return CIStatus(
-                state="pending", head_sha=source_version, url=build_url,
-                total=1, pending_count=1, summary=f"build '{name}' in progress",
+        failing: list[str] = []
+        pending_count = 0
+        success_count = 0
+        first_fail_url: str | None = None
+        first_pending_url: str | None = None
+        first_success_url: str | None = None
+        first_pending_name = "build"
+        first_success_name = "build"
+        head_sha = fresh[0].get("sourceVersion") or None
+        fallback_url = self._build_url(fresh[0].get("id"))
+
+        for b in fresh:
+            name = (b.get("definition") or {}).get("name", "build")
+            status = b.get("status")
+            build_result = b.get("result")
+            b_url = self._build_url(b.get("id"))
+            if status in _PENDING_STATUSES:
+                pending_count += 1
+                if first_pending_url is None:
+                    first_pending_url = b_url
+                    first_pending_name = name
+            elif build_result in _FAILURE_RESULTS:
+                failing.append(name)
+                if first_fail_url is None:
+                    first_fail_url = b_url
+            elif build_result in _SUCCESS_RESULTS:
+                success_count += 1
+                if first_success_url is None:
+                    first_success_url = b_url
+                    first_success_name = name
+
+        total = len(fresh)
+        if failing:
+            summary = (
+                f"build '{failing[0]}' failed" if total == 1
+                else f"{len(failing)} build(s) failed: {', '.join(failing)}"
             )
-        if build_result in _FAILURE_RESULTS:
             return CIStatus(
-                state="failure", head_sha=source_version, url=build_url,
-                total=1, failing=[name], summary=f"build '{name}' failed",
+                state="failure", head_sha=head_sha,
+                url=first_fail_url or fallback_url,
+                total=total, failing=failing, pending_count=pending_count,
+                summary=summary,
             )
-        if build_result in _SUCCESS_RESULTS:
+        if pending_count:
+            summary = (
+                f"build '{first_pending_name}' in progress" if total == 1
+                else f"{pending_count} build(s) in progress"
+            )
             return CIStatus(
-                state="success", head_sha=source_version, url=build_url,
-                total=1, summary=f"build '{name}' succeeded",
+                state="pending", head_sha=head_sha,
+                url=first_pending_url or fallback_url,
+                total=total, pending_count=pending_count,
+                summary=summary,
+            )
+        if success_count:
+            summary = (
+                f"build '{first_success_name}' succeeded" if total == 1
+                else f"{success_count} build(s) succeeded"
+            )
+            return CIStatus(
+                state="success", head_sha=head_sha,
+                url=first_success_url or fallback_url,
+                total=total, summary=summary,
             )
         return CIStatus(
-            state="none", head_sha=source_version, url=build_url,
-            total=1, summary="no build result",
+            state="none", head_sha=head_sha, url=fallback_url,
+            total=total, summary="no build result",
         )
 
     def get_ci_failures(
@@ -334,16 +410,12 @@ class AzureVCS:
     ) -> list[CIFailure]:
         """Feedback text for up to *limit* failed timeline records (issue #245 §2.1).
 
-        Reads the build's timeline and reports each failed record's
-        ``issues`` (structured warning/error entries Azure Pipelines already
-        attaches — no log download required). Best-effort: any read failure
-        yields an empty list.
+        Reads the timelines of failing non-stale latest builds across pipelines
+        and reports each failed record's ``issues`` (structured warning/error
+        entries Azure Pipelines already attaches — no log download required).
+        Best-effort: any read failure yields fewer (possibly zero) failures.
         """
-        path = _ado_api_version(
-            f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/build/builds"
-            f"?branchName=refs/heads/{branch}&statusFilter=all&$top=1"
-            f"&queryOrder=queueTimeDescending"
-        )
+        path = self._builds_url(branch)
         try:
             result = ado_get(path, self._pat)
         except Exception:
@@ -351,44 +423,47 @@ class AzureVCS:
         builds = result.get("value", [])
         if not builds:
             return []
-        latest = builds[0]
-        source_version = latest.get("sourceVersion") or None
-        if ref_sha and source_version and source_version.lower() != str(ref_sha).lower():
-            return []  # stale build — not the commit we were asked about
-        build_id = latest.get("id")
-        if not build_id:
-            return []
-        build_url = (
-            f"https://dev.azure.com/{self._org}/{self._project}"
-            f"/_build/results?buildId={build_id}"
-        )
 
-        timeline_path = _ado_api_version(
-            f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/build/builds/"
-            f"{build_id}/timeline"
-        )
-        try:
-            timeline = ado_get(timeline_path, self._pat)
-        except Exception:
-            return []
-
+        latest_builds = self._latest_builds_per_pipeline(builds)
         failures: list[CIFailure] = []
-        for record in timeline.get("records", []):
+        for build in latest_builds:
             if len(failures) >= limit:
                 break
-            if record.get("result") not in _FAILURE_RESULTS:
+            source_version = build.get("sourceVersion") or None
+            if ref_sha and source_version and source_version.lower() != str(ref_sha).lower():
+                continue  # stale build — not the commit we were asked about
+            if build.get("result") not in _FAILURE_RESULTS:
                 continue
-            issues = record.get("issues") or []
-            excerpt = "\n".join(
-                str(i.get("message", "")) for i in issues if i.get("message")
+            build_id = build.get("id")
+            if not build_id:
+                continue
+            build_url = self._build_url(build_id)
+
+            timeline_path = _ado_api_version(
+                f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/build/builds/"
+                f"{build_id}/timeline"
             )
-            if not excerpt:
-                excerpt = f"{record.get('type', 'record')} failed (no issue detail available)"
-            failures.append(CIFailure(
-                check=record.get("name", "build"),
-                url=f"{build_url}&view=logs&j={record.get('id')}" if record.get("id") else build_url,
-                excerpt=excerpt[:max_chars],
-            ))
+            try:
+                timeline = ado_get(timeline_path, self._pat)
+            except Exception:
+                continue
+
+            for record in timeline.get("records", []):
+                if len(failures) >= limit:
+                    break
+                if record.get("result") not in _FAILURE_RESULTS:
+                    continue
+                issues = record.get("issues") or []
+                excerpt = "\n".join(
+                    str(i.get("message", "")) for i in issues if i.get("message")
+                )
+                if not excerpt:
+                    excerpt = f"{record.get('type', 'record')} failed (no issue detail available)"
+                failures.append(CIFailure(
+                    check=record.get("name", "build"),
+                    url=f"{build_url}&view=logs&j={record.get('id')}" if record.get("id") else build_url,
+                    excerpt=excerpt[:max_chars],
+                ))
         return failures
 
     def capabilities(self) -> frozenset[Capability]:

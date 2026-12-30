@@ -47,6 +47,80 @@ def test_strip_html_preserves_autoswe_plan():
     assert result == "<AUTOSWE_PLAN>Do the thing</AUTOSWE_PLAN>"
 
 
+def test_strip_html_emits_newlines_for_br_and_block_tags():
+    """_strip_html emits newlines for <br> and closing block-level tags."""
+    assert _strip_html("line1<br>line2") == "line1\nline2"
+    assert _strip_html("<div>/plan</div><div>details</div>") == "/plan\ndetails"
+    assert _strip_html("<p>one</p><p>two</p>") == "one\ntwo"
+    assert _strip_html("<ul><li>a</li><li>b</li></ul>") == "a\nb"
+
+
+def test_normalize_comment_body_no_double_unescape(tracker, mock_ado_request, ado_route_table):
+    """Comments from fetch_comments -> normalize_comment_body are unescaped only once."""
+    profile = load_ado_fixture("profile_me.json")
+    ado_route_table[("GET", "https://app.vssps.visualstudio.com/_apis/profile")] = profile
+    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/77/comments")] = {
+        "comments": [
+            {
+                "id": 1,
+                "text": "<div>Use &lt;div&gt; and &amp;lt;span&amp;gt;</div>",
+                "createdBy": {"uniqueName": "natedorr@example.com"},
+                "createdDate": "2026-05-15T09:00:00Z",
+            },
+        ],
+    }
+
+    comments = tracker.fetch_comments(77)
+    assert len(comments) == 1
+    assert comments[0].body == "Use <div> and &lt;span&gt;"
+    body, is_bot = tracker.normalize_comment_body(comments[0])
+    assert body == "Use <div> and &lt;span&gt;"
+    assert is_bot is False
+
+
+def test_fetch_comments_paginates_continuation_token(tracker, mock_ado_request, ado_route_table):
+    """fetch_comments follows continuationToken until exhausted and guards against loops."""
+    profile = load_ado_fixture("profile_me.json")
+    ado_route_table[("GET", "https://app.vssps.visualstudio.com/_apis/profile")] = profile
+
+    pages = [
+        {
+            "comments": [
+                {"id": 2, "text": "second", "createdBy": {"uniqueName": "u@e.com"}, "createdDate": "2026-05-15T09:02:00Z"},
+            ],
+            "continuationToken": "tok-1",
+        },
+        {
+            "comments": [
+                {"id": 1, "text": "first", "createdBy": {"uniqueName": "u@e.com"}, "createdDate": "2026-05-15T09:01:00Z"},
+            ],
+            "continuationToken": "tok-1",  # repeated token -> must stop without looping
+        },
+    ]
+    call_idx = {"i": 0}
+
+    def _route(*args, **kwargs):
+        data = pages[call_idx["i"]]
+        call_idx["i"] += 1
+        return data
+
+    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/88/comments")] = _route
+
+    comments = tracker.fetch_comments(88)
+    assert [c.id for c in comments] == [1, 2]
+    assert any("continuationToken=tok-1" in c["path"] for c in mock_ado_request.calls)
+
+
+def test_authenticated_user_no_workitem1_fallback(tracker, mock_ado_request, ado_route_table):
+    """When Profile API fails, authenticated_user returns '' without querying work item #1."""
+    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = (
+        load_ado_fixture("workitem_open_with_plan.json")
+    )
+
+    assert tracker.authenticated_user() == ""
+    assert not any("workitems/1" in c["path"] for c in mock_ado_request.calls)
+
+
 # ---------------------------------------------------------------------------
 # AzureTracker — read-only methods
 # ---------------------------------------------------------------------------
@@ -243,10 +317,10 @@ def test_fetch_issue(tracker, mock_ado_request, ado_route_table):
 
 def test_fetch_comments_pending(tracker, mock_ado_request, ado_route_table):
     raw = load_ado_fixture("comments_workitem_pending.json")
-    workitem = load_ado_fixture("workitem_open_with_plan.json")
+    profile = load_ado_fixture("profile_me.json")
 
     ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/100/comments")] = raw
-    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = workitem
+    ado_route_table[("GET", "https://app.vssps.visualstudio.com/_apis/profile")] = profile
 
     result = tracker.fetch_comments(100)
 
@@ -318,10 +392,10 @@ def test_fetch_comments_same_author_normalization(tracker, mock_ado_request, ado
     based on body content (bot marker) and authenticated user comparison.
     """
     raw = load_ado_fixture("comments_workitem_waiting_same_author.json")
-    workitem = load_ado_fixture("workitem_open_with_plan.json")
+    profile = load_ado_fixture("profile_me.json")
 
     ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/70/comments")] = raw
-    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = workitem
+    ado_route_table[("GET", "https://app.vssps.visualstudio.com/_apis/profile")] = profile
 
     result = tracker.fetch_comments(70)
 
@@ -1046,7 +1120,7 @@ def test_bot_comment_roundtrip(tracker, mock_ado_request, ado_route_table):
 
 def test_fetch_comments_mixed_html_and_markdown(tracker, mock_ado_request, ado_route_table):
     """fetch_comments handles both HTML bot comments and markdown user comments."""
-    workitem = load_ado_fixture("workitem_open_with_plan.json")
+    profile = load_ado_fixture("profile_me.json")
 
     ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/50/comments")] = {
         "comments": [
@@ -1064,7 +1138,7 @@ def test_fetch_comments_mixed_html_and_markdown(tracker, mock_ado_request, ado_r
             },
         ],
     }
-    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = workitem
+    ado_route_table[("GET", "https://app.vssps.visualstudio.com/_apis/profile")] = profile
 
     comments = tracker.fetch_comments(50)
 

@@ -2933,6 +2933,121 @@ def test_fetch_prune_issues_prune(tmp_path, monkeypatch):
     assert "fetch" in cmd and "--prune" in cmd and "origin" in cmd
 
 
+def test_fetch_prune_uses_check_true(tmp_path, monkeypatch):
+    """fetch_prune calls _run with check=True so failures raise to purge_gone_branches."""
+    seen_check = []
+
+    def fake_run(args, cwd=None, check=True, **kwargs):
+        seen_check.append(check)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        from autoswe.vcs.worktree import fetch_prune
+        fetch_prune(tmp_path / "_main")
+
+    assert seen_check == [True]
+
+
+def test_run_sets_git_terminal_prompt_and_timeout(tmp_path):
+    """_run injects GIT_TERMINAL_PROMPT=0, merges custom env, and sets default timeout."""
+    with patch("autoswe.vcs.worktree.subprocess.run") as mock_sub:
+        mock_sub.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        from autoswe.vcs.worktree import _run
+        _run(["git", "status"], cwd=tmp_path, env={"GIT_EDITOR": "true"})
+
+    kwargs = mock_sub.call_args.kwargs
+    assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert kwargs["env"]["GIT_EDITOR"] == "true"
+    assert kwargs["timeout"] == 120
+
+
+def test_commit_and_push_stages_uncommitted_edits_when_ahead(tmp_path, monkeypatch):
+    """When agent already committed, commit_and_push still stages uncommitted edits before amend."""
+    monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
+    calls = []
+
+    def fake_run(args, cwd=None, check=True, **kwargs):
+        calls.append(list(args))
+        cmd = " ".join(str(a) for a in args)
+        if "origin/autoswe/issue-1..HEAD" in cmd:
+            return MagicMock(returncode=0, stdout="aaa1111 agent commit\n", stderr="")
+        if "rev-list" in cmd and "--parents" in cmd:
+            return MagicMock(returncode=0, stdout="aaa1111 bbb2222\n", stderr="")
+        if "diff --cached --quiet" in cmd:
+            return MagicMock(returncode=1, stdout="", stderr="")
+        if "rev-parse" in cmd:
+            return MagicMock(returncode=0, stdout="ccc3333", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        from autoswe.vcs.worktree import commit_and_push
+        result = commit_and_push(wt_dir, "o", "r", 1, "Fixes #1", "main")
+
+    assert result["committed"] is True
+    add_idx = next(i for i, c in enumerate(calls) if "add" in c and "-A" in c)
+    amend_idx = next(i for i, c in enumerate(calls) if "--amend" in c)
+    assert add_idx < amend_idx
+
+
+def test_commit_and_push_commits_on_top_of_merge_when_dirty(tmp_path, monkeypatch):
+    """When HEAD is a merge commit with uncommitted edits, commit on top instead of amending."""
+    monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
+    calls = []
+
+    def fake_run(args, cwd=None, check=True, **kwargs):
+        calls.append(list(args))
+        cmd = " ".join(str(a) for a in args)
+        if "origin/autoswe/issue-1..HEAD" in cmd:
+            return MagicMock(returncode=0, stdout="aaa1111 merge\n", stderr="")
+        if "rev-list" in cmd and "--parents" in cmd:
+            return MagicMock(returncode=0, stdout="aaa1111 bbb2222 ccc3333\n", stderr="")
+        if "diff --cached --quiet" in cmd:
+            return MagicMock(returncode=1, stdout="", stderr="")
+        if "rev-parse" in cmd:
+            return MagicMock(returncode=0, stdout="ddd4444", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        from autoswe.vcs.worktree import commit_and_push
+        result = commit_and_push(wt_dir, "o", "r", 1, "Fixes #1", "main")
+
+    assert result["committed"] is True
+    assert not any("--amend" in c for c in calls)
+    assert any("commit" in c and "-m" in c for c in calls)
+
+
+def test_rebase_continue_uses_git_editor_true_and_check_true(tmp_path, monkeypatch):
+    """Both commit_and_push and sync_branch run rebase --continue with GIT_EDITOR=true and check=True."""
+    monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+
+    for func_name in ("commit_and_push", "sync_branch"):
+        rebase_calls = []
+
+        def fake_run(args, cwd=None, check=True, env=None, _calls=rebase_calls, **kwargs):
+            if "rebase" in args and "--continue" in args:
+                _calls.append({"check": check, "env": env})
+            if "rev-parse" in args:
+                return MagicMock(returncode=0, stdout="abc1234", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("autoswe.vcs.worktree._git_operation_in_progress", return_value="rebase"), \
+             patch("autoswe.vcs.worktree.get_merge_conflict_files", return_value=[]), \
+             patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+            from autoswe.vcs import worktree as wt_mod
+            if func_name == "commit_and_push":
+                wt_mod.commit_and_push(wt_dir, "o", "r", 1, "msg", "main")
+            else:
+                wt_mod.sync_branch(wt_dir, "o", "r", 1, "main")
+
+        assert rebase_calls == [{"check": True, "env": {"GIT_EDITOR": "true"}}]
+
+
 def test_remote_branch_exists_true(tmp_path, monkeypatch):
     """remote_branch_exists returns True when show-ref --verify succeeds."""
     monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))

@@ -53,6 +53,7 @@ class NormalizedComment:
     raw_author_login: str = ""  # original login before normalization (for allowlist)
     id: int | None = None       # provider's comment ID
     is_bot: bool = False        # set by adapter from bot_comment_ids membership
+    body_normalized: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass

@@ -78,31 +78,48 @@ def _is_bot_comment(body: str) -> bool:
 _AUTOSWE_TAG_RE = re.compile(r"</?AUTOSWE_\w+>")
 
 
+_BLOCK_TAGS = frozenset({
+    "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre",
+})
+
+
 class _StripHTML(HTMLParser):
     """Minimal HTML → text converter that preserves <AUTOSWE_*> tags.
 
     Strips standard HTML tags (``<p>``, ``<br>``, ``<b>``, etc.) while
     preserving custom autoSWE tags like ``<AUTOSWE_PLAN>`` and
     ``<AUTOSWE_QUESTIONS>`` that the orchestrator uses for parsing.
+    Emits ``\\n`` for ``<br>`` and closing block-level tags so line-start
+    slash commands stay on separate lines.
     """
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=False)
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs):
         if tag.upper().startswith("AUTOSWE_"):
             # HTMLParser lowercases tag names; preserve uppercase for autoSWE tags
             self._parts.append(f"<{tag.upper()}>")
+        elif tag == "br":
+            self._parts.append("\n")
 
     def handle_endtag(self, tag: str):
         if tag.upper().startswith("AUTOSWE_"):
             self._parts.append(f"</{tag.upper()}>")
+        elif tag in _BLOCK_TAGS:
+            self._parts.append("\n")
 
     def handle_data(self, data: str):
         self._parts.append(data)
 
+    def handle_entityref(self, name: str):
+        self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str):
+        self._parts.append(f"&#{name};")
+
     def get_text(self) -> str:
-        return "".join(self._parts)
+        return "".join(self._parts).strip()
 
 
 def _strip_html(html: str) -> str:
@@ -338,12 +355,28 @@ class AzureTracker:
         # stable 7.1 returns HTTP 400 asking for the -preview flag
         # (regression tracked in issue 022). format=Markdown so the `text`
         # field round-trips the stored Markdown.
-        path = (
+        base_path = (
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/"
             f"{issue_number}/comments?format=Markdown&api-version=7.1-preview"
         )
-        raw = ado_get(path, self._pat)
-        comments_raw = raw.get("comments", [])
+        comments_raw: list[dict] = []
+        token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            path = (
+                f"{base_path}&continuationToken={_encode_path_segment(token)}"
+                if token else base_path
+            )
+            raw = ado_get(path, self._pat)
+            page_comments = raw.get("comments", [])
+            if not page_comments:
+                break
+            comments_raw.extend(page_comments)
+            next_token = raw.get("continuationToken")
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            token = next_token
 
         # Resolve the authenticated PAT owner for comparison
         try:
@@ -353,18 +386,20 @@ class AzureTracker:
 
         results = []
         for c in comments_raw:
-            body = html.unescape(c.get("text", "") or "")
+            raw_text = c.get("text", "") or ""
+            # Check bot status before stripping HTML comments (BOT_MARKER is an
+            # HTML comment that _strip_html drops). Strip HTML tags BEFORE
+            # html.unescape so escaped code like &lt;div&gt; is decoded once
+            # and never mistaken for a real HTML tag.
+            is_bot = _is_bot_comment(raw_text) or _is_bot_comment(html.unescape(raw_text))
+            body = html.unescape(_strip_html(raw_text))
             author_raw = c.get("createdBy", {}).get("uniqueName", "")
 
             # Normalize author_login for sync.py compatibility.
             # Azure DevOps strips HTML comments from rendered bodies, so the
             # BOT_MARKER check is augmented with content-based pattern detection.
-            if _is_bot_comment(body):
+            if is_bot:
                 author_login = "BOT"
-                # Bot comments may contain HTML tags from older versions of the
-                # bot that posted via format=Html. Strip them so orchestrator
-                # code sees clean text. BOT_MARKER re-appended below.
-                body = _strip_html(body)
                 # Re-append marker that _strip_html removes (HTMLParser drops
                 # comments).  The marker is needed by is_bot_comment() and
                 # _find_last_bot_comment_ts() in tracking/comments.py.
@@ -382,6 +417,7 @@ class AzureTracker:
                     author_login=author_login,
                     raw_author_login=author_raw,
                     id=c.get("id"),
+                    body_normalized=True,
                 )
             )
         # ADO's comments API returns comments newest-first (descending by id),
@@ -408,15 +444,10 @@ class AzureTracker:
         return self._extract_status(issue.labels)
 
     def authenticated_user(self) -> str:
-        """Return the email of the authenticated PAT owner.
-
-        Primary: ADO Profile API (reliable, no dependency on work item existence).
-        Fallback: work item #1 System.CreatedBy (legacy path).
-        """
+        """Return the email of the authenticated PAT owner via ADO Profile API."""
         if self._authenticated_user is not None:
             return self._authenticated_user
 
-        # Primary: Profile API — works regardless of work item existence
         try:
             me_path = "https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1"
             raw = ado_get(me_path, self._pat)
@@ -429,23 +460,11 @@ class AzureTracker:
                 or raw.get("principalName", "")
                 or raw.get("uniqueName", "")
             )
-            if self._authenticated_user:
-                return self._authenticated_user
-        except RuntimeError:  # Profile API call failed; fall through to workitem fallback.
-            pass
-
-        # Fallback: work item #1 CreatedBy
-        try:
-            path = _ado_api_version(
-                f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/1"
-            )
-            raw = ado_get(path, self._pat)
-            created_by = raw.get("fields", {}).get("System.CreatedBy", {})
-            self._authenticated_user = created_by.get("uniqueName", "")
-        except RuntimeError:  # Work item lookup also failed; leave _authenticated_user as None.
-            pass
-
-        return self._authenticated_user or ""
+            return self._authenticated_user
+        except RuntimeError as e:
+            dbg.debug("authenticated_user: Profile API lookup failed: %s", e)
+            self._authenticated_user = ""
+            return ""
 
     # ---- Write methods (Stage 5) ----
 
@@ -604,13 +623,17 @@ class AzureTracker:
         """Return ``(body, is_bot)`` after provider-specific normalisation.
 
         Azure DevOps wraps rich-text user comments in ``<div>`` tags and stores
-        HTML entities in the body, so decode entities and strip HTML tags
-        (preserving ``<AUTOSWE_*>`` markers). Bot detection is content-based
-        because ADO strips HTML comments from rendered bodies, so the
-        BOT_MARKER alone is not reliable.
+        HTML entities in the body, so strip HTML tags (preserving
+        ``<AUTOSWE_*>`` markers) and decode entities once. Comments already
+        normalised by :meth:`fetch_comments` (``body_normalized=True``) are
+        passed through untouched so escaped code like ``&lt;div&gt;`` is never
+        double-unescaped. Bot detection is content-based because ADO strips
+        HTML comments from rendered bodies, so BOT_MARKER alone is not reliable.
         """
-        body = html.unescape(comment.body or "")
-        body = _strip_html(body)
+        if comment.body_normalized:
+            body = comment.body or ""
+        else:
+            body = html.unescape(_strip_html(comment.body or ""))
         return body, _is_bot_comment(body)
 
     def assign_to_user(self, issue_number: int, login: str | None) -> None:
