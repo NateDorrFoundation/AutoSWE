@@ -17,6 +17,10 @@ dbg = get_debug_logger()
 _RETRY_AFTER_MIN = 1.0
 _RETRY_AFTER_MAX = 300.0
 
+# Upper bound for a primary `X-RateLimit-Reset` sleep so a malformed or
+# far-future header can't hang a worker indefinitely.
+_RATE_LIMIT_RESET_MAX = 3600.0
+
 
 def _parse_retry_after(value: str | None) -> float | None:
     """Parse a ``Retry-After`` header value into seconds to wait.
@@ -58,7 +62,8 @@ def _gh_request(
     """Generic GitHub API request with exponential backoff on rate-limit/errors.
 
     Rate-limit / transient-error handling:
-    - 403 (primary limit): sleep until ``X-RateLimit-Reset``.
+    - 403 (primary limit, ``X-RateLimit-Remaining == "0"`` or ``"rate limit"`` in body):
+      sleep until ``X-RateLimit-Reset`` (clamped to ``[60, 3600]``).
     - 403 (secondary limit, ``Retry-After`` present): honor ``Retry-After``.
     - 429: honor ``Retry-After`` if present, else exponential backoff; retry.
     - 5xx: exponential backoff; retry.
@@ -101,9 +106,17 @@ def _gh_request(
                     log(f"[RATELIM] 403 secondary rate limit hit. Waiting {retry_after:.0f}s (Retry-After)")
                     time.sleep(retry_after)
                     continue
-                reset_ts = int(e.headers.get("X-RateLimit-Reset", 0))
-                if reset_ts and attempt < max_retries - 1:
-                    wait_seconds = max(60, reset_ts - time.time())
+                remaining_header = e.headers.get("X-RateLimit-Remaining")
+                is_rate_limit = (
+                    (remaining_header is not None and remaining_header.strip() == "0")
+                    or "rate limit" in content.lower()
+                )
+                try:
+                    reset_ts = int(e.headers.get("X-RateLimit-Reset", 0))
+                except (TypeError, ValueError):
+                    reset_ts = 0
+                if is_rate_limit and reset_ts and attempt < max_retries - 1:
+                    wait_seconds = min(_RATE_LIMIT_RESET_MAX, max(60, reset_ts - time.time()))
                     log(f"[RATELIM] 403 rate limit hit. Waiting {wait_seconds:.0f}s until reset")
                     time.sleep(wait_seconds)
                     continue
