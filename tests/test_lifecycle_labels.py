@@ -305,3 +305,12 @@ def test_catchup_kind_and_statuses_are_registered():
     assert {"catching_up", "caught_up"} <= VALID_STATUSES
     assert "autoswe:catching_up" in AUTOSWE_LABELS
     assert "autoswe:caught_up" in AUTOSWE_LABELS
+
+
+def test_review_ready_empty_body_without_verdict_fails_closed():
+    """REVIEW_READY with empty body and no structured verdict must map to failed."""
+    from autoswe.tracking.labels import _map_done_to_status
+
+    assert _map_done_to_status("REVIEW_READY\t") == "failed"
+    assert _map_done_to_status("REVIEW_READY\t   \n  ") == "failed"
+    assert _map_done_to_status("REVIEW_READY\t", verdict="LGTM") == "reviewed"

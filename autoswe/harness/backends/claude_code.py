@@ -11,6 +11,7 @@ canonical mapping, so handlers no longer carry Claude-specific tool names.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import warnings
 from collections.abc import Awaitable
@@ -19,6 +20,19 @@ from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness.backends.base import RunResult, RunSpec
+from autoswe.harness.backends.claude_frames import (
+    FRAME_LIMIT_BYTES,
+    TASK_FIELD_LIMIT_BYTES,
+    TASK_OUTPUT_DUPLICATE_MARKER,
+    TASK_OUTPUT_PAYLOAD_KEYS,
+    TASK_OUTPUT_TRUNCATION_MARKER,
+    TOOL_RESULT_FIELD_LIMIT_BYTES,
+    FrameSanitizationError,
+    bound_task_output_value,
+    bound_tool_result_value,
+    make_sanitizing_transport,
+    truncate_utf8,
+)
 from autoswe.harness.prompts import BOT_MARKER
 
 _dbg = get_debug_logger()
@@ -218,66 +232,71 @@ def _get_retryable_exceptions() -> tuple:
     return _RETRYABLE_SDK_EXCEPTIONS
 
 
-# ---------- Task/TaskOutput payload bounding (issue #351) ----------
+_FRAME_ERROR_MESSAGE = (
+    "Claude SDK response frame could not be decoded or bounded; retry the run"
+)
+
+
+def _query_accepts_transport(query_func) -> bool:
+    """Whether a query callable exposes the SDK transport keyword."""
+    try:
+        parameters = inspect.signature(query_func).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.name == "transport"
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def _is_sdk_query(query_func) -> bool:
+    """Distinguish the real SDK entry point from lightweight test doubles."""
+    module = str(getattr(query_func, "__module__", ""))
+    return module.split(".", 1)[0] == "claude_agent_sdk"
+
+
+def _exception_chain(error: BaseException):
+    """Yield an exception, nested group members, and causes without cycles."""
+    seen: set[int] = set()
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        children = list(getattr(current, "exceptions", ()) or ())
+        context = current.__cause__ or current.__context__
+        if context is not None:
+            children.append(context)
+        pending.extend(reversed(children))
+
+
+# ---------- Task/TaskOutput and general tool payload bounding (issue #351/#357) ----------
 
 # A subagent transcript can be duplicated in both ``output`` and ``result``.
 # Keep each copy small enough that the hook's control response and the resulting
 # tool message stay well below the SDK's stdout frame limit.
-_TASK_OUTPUT_STRING_LIMIT = 32_000
-_TASK_OUTPUT_TRUNCATION_MARKER = "\n... [truncated]"
-_TASK_OUTPUT_PAYLOAD_KEYS = frozenset({"output", "result"})
+_TASK_OUTPUT_STRING_LIMIT = TASK_FIELD_LIMIT_BYTES
+_TOOL_OUTPUT_STRING_LIMIT = TOOL_RESULT_FIELD_LIMIT_BYTES
+_TASK_OUTPUT_TRUNCATION_MARKER = TASK_OUTPUT_TRUNCATION_MARKER
+_TASK_OUTPUT_DUPLICATE_MARKER = TASK_OUTPUT_DUPLICATE_MARKER
+_TASK_OUTPUT_PAYLOAD_KEYS = TASK_OUTPUT_PAYLOAD_KEYS
 
 
 def _truncate_task_output_string(value: str) -> str:
     """Bound one oversized transcript string, including its marker."""
-    if len(value) <= _TASK_OUTPUT_STRING_LIMIT:
-        return value
-    prefix_length = _TASK_OUTPUT_STRING_LIMIT - len(_TASK_OUTPUT_TRUNCATION_MARKER)
-    return value[:prefix_length] + _TASK_OUTPUT_TRUNCATION_MARKER
+    return truncate_utf8(value, _TASK_OUTPUT_STRING_LIMIT, _TASK_OUTPUT_TRUNCATION_MARKER)
 
 
 def _bound_task_output_value(value, *, bound_strings: bool = False):
-    """Return ``(bounded_value, changed)`` without mutating *value*.
-
-    Strings are bounded only at the root of a direct string response or within
-    an ``output``/``result`` payload. Other fields are preserved verbatim. The
-    recursive copier reuses unchanged subtrees, so small responses do not get
-    rewritten by the PostToolUse hook.
-    """
-    if isinstance(value, str):
-        if not bound_strings:
-            return value, False
-        bounded = _truncate_task_output_string(value)
-        return bounded, bounded != value
-
-    if isinstance(value, dict):
-        changed = False
-        bounded_dict = {}
-        for key, item in value.items():
-            bounded_item, item_changed = _bound_task_output_value(
-                item,
-                bound_strings=bound_strings or key in _TASK_OUTPUT_PAYLOAD_KEYS,
-            )
-            bounded_dict[key] = bounded_item
-            changed = changed or item_changed
-        return (bounded_dict if changed else value), changed
-
-    if isinstance(value, list):
-        changed = False
-        bounded_items = []
-        for item in value:
-            bounded_item, item_changed = _bound_task_output_value(
-                item, bound_strings=bound_strings
-            )
-            bounded_items.append(bounded_item)
-            changed = changed or item_changed
-        return (bounded_items if changed else value), changed
-
-    return value, False
+    """Return ``(bounded_value, changed)`` without mutating *value*."""
+    return bound_task_output_value(value, bound_strings=bound_strings)
 
 
 async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
-    """Bound oversized Task/TaskOutput results for the CLI's next tool result."""
+    """Bound oversized Task/TaskOutput results (32 KiB) for the next tool result."""
     if not isinstance(input_data, dict) or "tool_response" not in input_data:
         return {}
 
@@ -290,6 +309,41 @@ async def _post_tool_use_bound_task_output(input_data, _tool_use_id, _ctx):
         # Hooks must not turn a malformed tool response into a failed run.
         return {}
     if not changed:
+        return {}
+    try:
+        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES:
+            return {}
+    except (TypeError, ValueError, RecursionError):
+        return {}
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": bounded,
+        }
+    }
+
+
+async def _post_tool_use_bound_tool_output(input_data, _tool_use_id, _ctx):
+    """Bound oversized Read/Grep/Glob/Bash results (64 KiB) before context entry."""
+    if not isinstance(input_data, dict) or "tool_response" not in input_data:
+        return {}
+
+    response = input_data["tool_response"]
+    try:
+        bounded, changed = bound_tool_result_value(
+            response, limit=_TOOL_OUTPUT_STRING_LIMIT
+        )
+    except (RecursionError, TypeError):
+        return {}
+    if not changed:
+        return {}
+    try:
+        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES:
+            return {}
+    except (TypeError, ValueError, RecursionError):
         return {}
 
     return {
@@ -621,9 +675,11 @@ class ClaudeCodeBackend:
 
     async def _run_async(self, spec: RunSpec) -> RunResult:
         """Run Claude Agent SDK. Returns a RunResult dataclass."""
+        import claude_agent_sdk._errors as _sdk_errors
         from claude_agent_sdk import (  # deferred import: SDK may not be installed
             AssistantMessage,
             ClaudeAgentOptions,
+            ClaudeSDKError,
             HookMatcher,
             ResultMessage,
             ServerToolUseBlock,
@@ -633,6 +689,8 @@ class ClaudeCodeBackend:
             UserMessage,
             query,
         )
+
+        CLIJSONDecodeError = getattr(_sdk_errors, "CLIJSONDecodeError", FrameSanitizationError)
 
         _resume_lbl = "NEW" if not spec.resume else spec.resume[:8]
         _fork_lbl = " fork" if (spec.fork_session and spec.resume) else ""
@@ -750,7 +808,11 @@ class ClaudeCodeBackend:
                 HookMatcher(
                     matcher="Task|TaskOutput",
                     hooks=[_post_tool_use_bound_task_output],
-                )
+                ),
+                HookMatcher(
+                    matcher="Read|Grep|Glob|Bash",
+                    hooks=[_post_tool_use_bound_tool_output],
+                ),
             ]
         }
         if spec.can_use_tool is not None:
@@ -792,13 +854,26 @@ class ClaudeCodeBackend:
         plan_posted_body: str | None = None
         structured_output: dict | None = None
         progress_state = ProgressState()
+        transport = None
 
         def _question_asked() -> bool:
             return bool(spec.state and spec.state.get("asked_question_md"))
 
         try:
+            accepts_transport = _query_accepts_transport(query)
+            if not accepts_transport and _is_sdk_query(query):
+                raise ClaudeSDKError("Claude SDK does not support bounded response frames")
+            if accepts_transport:
+                transport = make_sanitizing_transport(prompt_source, options)
+                query_source = query(
+                    prompt=prompt_source, options=options, transport=transport
+                )
+            else:
+                # Keep lightweight test doubles and alternate wrappers compatible;
+                # the real SDK entry point is fail-closed when transport is absent.
+                query_source = query(prompt=prompt_source, options=options)
             with _can_use_tool_shadowing_suppressed(spec.can_use_tool is not None):
-                async for msg in query(prompt=prompt_source, options=options):
+                async for msg in query_source:
                     if isinstance(msg, AssistantMessage):
                         if session_id is None and msg.session_id:
                             session_id = msg.session_id
@@ -864,8 +939,42 @@ class ClaudeCodeBackend:
                     # running more tools after posting a question.
                     if spec.state and spec.state.get("asked_question_md"):
                         break
-        except (RuntimeError, Exception) as e:
-            error_msg = str(e).lower()
+            if transport is not None:
+                frame_error = getattr(transport, "frame_error", None)
+                if isinstance(frame_error, FrameSanitizationError):
+                    raise frame_error
+        except (CLIJSONDecodeError, FrameSanitizationError, json.JSONDecodeError) as e:
+            # CLIJSONDecodeError retains the raw line.  Never include it (or the
+            # exception text) in AutoSWE logs/comments; use a fresh-query retry.
+            log(f"[CLAUDE] bounded SDK frame failure ({type(e).__name__})")
+            raise ClaudeSDKError(_FRAME_ERROR_MESSAGE) from None
+        except Exception as e:
+            tracked_frame_error = getattr(transport, "frame_error", None)
+            if isinstance(tracked_frame_error, FrameSanitizationError):
+                log("[CLAUDE] bounded SDK frame failure; retrying fresh query")
+                raise ClaudeSDKError(_FRAME_ERROR_MESSAGE) from None
+            frame_error_types = (CLIJSONDecodeError, FrameSanitizationError, json.JSONDecodeError)
+            chain = tuple(_exception_chain(e))
+            if any(
+                isinstance(item, frame_error_types)
+                or item.__class__.__name__
+                in {"CLIJSONDecodeError", "SDKJSONDecodeError", "JSONDecodeError"}
+                for item in chain
+            ):
+                log("[CLAUDE] bounded SDK frame failure; retrying fresh query")
+                raise ClaudeSDKError(_FRAME_ERROR_MESSAGE) from None
+            try:
+                error_msg = str(e).lower()
+            except Exception:
+                error_msg = ""
+            if any(
+                "maximum buffer size" in str(item).lower()
+                or "json message exceeded" in str(item).lower()
+                or "failed to decode json" in str(item).lower()
+                for item in chain
+            ):
+                log("[CLAUDE] bounded SDK frame failure; retrying fresh query")
+                raise ClaudeSDKError(_FRAME_ERROR_MESSAGE) from None
             # Async generator crashes and "Claude Code returned an error result:
             # success" (SDK throws Exception on ollama even after a successful run).
             # In both cases we already captured the result via the message stream,

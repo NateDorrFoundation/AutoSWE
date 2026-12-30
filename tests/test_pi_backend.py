@@ -2424,3 +2424,110 @@ def test_run_multiple_responses_in_order():
     assert r1.text == "first" and r1.session_id == "a"
     assert r2.text == "second" and r2.session_id == "b"
     assert len(fake.calls) == 2
+
+
+def test_build_argv_includes_bound_tool_results_extension():
+    """Every Pi run loads the bundled source-level tool_result bounding extension."""
+    argv = _pi_mod._build_argv(_spec(), {}, "pi", [], "sess-ext")
+    assert "--extension" in argv
+    ext_path = argv[argv.index("--extension") + 1]
+    assert ext_path.endswith("bound_tool_results.ts")
+
+
+def test_message_end_clears_delta_accumulators():
+    """Authoritative assistant message_end releases accumulated deltas."""
+    acc = _pi_mod._PiAccumulator()
+    _pi_mod._parse_line(
+        json.dumps({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": "partial ",
+            },
+        }),
+        acc,
+        callback=lambda _msg: None,
+    )
+    assert acc._delta_by_index
+    assert acc._delta_streamed
+    assert acc._delta_fired_at
+
+    _pi_mod._parse_line(
+        json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "final answer"}],
+            },
+        }),
+        acc,
+        callback=lambda _msg: None,
+    )
+    assert acc.text == "final answer"
+    assert acc._delta_by_index == {}
+    assert acc._delta_streamed == {}
+    assert acc._delta_fired_at == {}
+
+
+def test_stdout_overflow_logs_stream_stats_summary():
+    """Tripping _MAX_STREAM_BYTES logs a compact event-type byte breakdown."""
+    line = json.dumps({"type": "tool_execution_end", "toolName": "grep", "result": "x" * 2048}) + "\n"
+    proc = _mock_process(stdout=line, returncode=0)
+    logged: list[str] = []
+
+    async def _run():
+        with patch.object(_pi_mod, "_MAX_STREAM_BYTES", 256):
+            with patch.object(_pi_mod, "log", side_effect=logged.append):
+                with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+                    return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.subtype == "error"
+    assert result.ok is False
+    overflow_lines = [m for m in logged if "stdout exceeded" in m]
+    assert len(overflow_lines) == 1
+    assert "lines=1" in overflow_lines[0]
+    assert "type=tool_execution_end" in overflow_lines[0]
+    assert "tool=grep" in overflow_lines[0]
+
+
+def test_bound_tool_results_extension_behavior():
+    """Direct Node check of bound_tool_results.ts for passthrough and UTF-8 capping."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    ext_path = _pi_mod._BOUND_TOOL_RESULTS_EXT
+    assert ext_path.is_file()
+
+    script = (
+        "import assert from 'node:assert/strict';"
+        "import { pathToFileURL } from 'node:url';"
+        f"const mod = await import(pathToFileURL({json.dumps(str(ext_path))}).href);"
+        "const small = { content: [{ type: 'text', text: 'hello' }], isError: false, usage: { tokens: 3 } };"
+        "assert.equal(mod.boundToolResultEvent(small, 32768), undefined);"
+        "const bigText = 'é'.repeat(25000);"
+        "const big = { content: [{ type: 'text', text: bigText }], isError: true, usage: { tokens: 99 } };"
+        "const patched = mod.boundToolResultEvent(big, 32768);"
+        "assert.ok(patched && Array.isArray(patched.content));"
+        "const out = patched.content[0].text;"
+        "assert.ok(Buffer.byteLength(out, 'utf8') <= 32768);"
+        "assert.ok(out.endsWith('[truncated by AutoSWE; narrow your grep/read scope]'));"
+        "assert.equal(big.isError, true);"
+        "assert.deepEqual(big.usage, { tokens: 99 });"
+        "assert.equal('isError' in patched, false);"
+        "assert.equal('usage' in patched, false);"
+        "assert.equal(big.content[0].text, bigText);"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
