@@ -636,6 +636,39 @@ class TestQueuePruneEdgeCases:
         assert saved["last_synced"] == "new"
         assert set(saved["bot_comment_ids"]) == {1, 2}
 
+    def test_cycle_baseline_preserves_legacy_concurrent_status(
+        self, isolated_autoswe_dir,
+    ):
+        slug = "gh:owner_repo_1"
+        legacy = {
+            "id": slug,
+            "title": "original",
+            "last_synced": "old",
+            "bot_comment_ids": [],
+        }
+        with LockedQueue() as lq:
+            lq.queue[slug] = legacy
+
+        baseline = load_queue()
+        patch = {slug: dict(legacy)}
+        # TaskState normalization materializes this field even though the
+        # legacy on-disk/baseline entry did not contain it.
+        patch[slug]["autoswe_status"] = None
+        patch[slug]["last_synced"] = "new"
+
+        with LockedQueue() as lq:
+            lq.queue[slug].update({
+                "autoswe_status": "fixed",
+                "title": "concurrent title",
+            })
+
+        save_queue(patch, baseline=baseline)
+        saved = load_queue()[slug]
+
+        assert saved["autoswe_status"] == "fixed"
+        assert saved["title"] == "concurrent title"
+        assert saved["last_synced"] == "new"
+
     def test_prune_keeps_pending_tasks(self, isolated_autoswe_dir, capsys):
         """Pending tasks should never be pruned."""
         from datetime import datetime, timedelta, timezone

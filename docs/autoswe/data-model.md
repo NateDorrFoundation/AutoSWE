@@ -4,7 +4,7 @@
 
 Stored at `data/queue.json`. Managed via `LockedQueue` (cross-platform file lock via `portalocker`). A dict keyed by task slug.
 
-Poll cycles use a starting snapshot plus protected slugs when saving. Unchanged stale entries are not written, changed entries merge field-by-field with the latest locked state, and active-dispatch slugs are excluded entirely. This prevents a regular poller from restoring an old status or command watermark over a targeted worker's newer entry; `bot_comment_ids` is still unioned for concurrent append-only updates. A slug created concurrently after the baseline is preserved from the fresh on-disk entry rather than overwritten with an uncomparable stale snapshot.
+Poll cycles use a starting snapshot plus protected slugs when saving. Unchanged stale entries are not written, changed entries merge field-by-field with the latest locked state, and active-dispatch slugs are excluded entirely. This prevents a regular poller from restoring an old status or command watermark over a targeted worker's newer entry; `bot_comment_ids` is still unioned for concurrent append-only updates. A slug created concurrently after the baseline is preserved from the fresh on-disk entry rather than overwritten with an uncomparable stale snapshot. A changed field is written only while fresh on-disk state still matches the baseline; fields absent from legacy baselines are added only when absent on disk, so a materialized `autoswe_status=None` cannot erase a concurrent terminal status.
 
 This file is **the source of truth for what autoSWE runs**. The poll loop writes it from issue comments; dispatch reads it. It is *also*, today, the de-facto history store — the poll loop upserts every issue it sees and never deletes a task, so `queue.json` accumulates COMPLETED (`fixed`/`synced`/`shipped`/`reviewed`)/`skipped`/`gh_closed` tasks indefinitely. The dispatch loop ignores those (only dispatches non-noop Actions), so they're harmless, but the file grows without bound. (Direction: the run map should only carry actionable tasks; long-term history, if it's wanted, belongs in a separate store or a periodic prune. See `debugging.md` for a manual prune.)
 
@@ -347,7 +347,11 @@ class PRResult:
 
 ### `running/{slug_to_filename(slug)}.pid`
 
-One line: the process PID. Created exclusively before the handler runs and never overwritten while live. The dispatch entry is saved before the PID is deleted, so the lock remains authoritative through the terminal/error queue transition. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`); stale PID files (dead processes) are auto-cleaned. A live PID defers its slug for the rest of a regular poll cycle, and normal reconciliation resumes after the worker saves and releases it.
+One line: the process PID. A complete temporary file is atomically renamed into place while the per-slug `.lock` is held; the PID is never overwritten while live. The dispatch entry is saved before the owned PID/lock is released, so the lock remains authoritative through the terminal/error queue transition. Used for concurrency control (`MAX_CONCURRENT` gate, `is_repo_locked()`, `is_task_running()`); stale PID files (dead processes) are auto-cleaned only under the stable lock. A live PID or held/unverifiable lock defers its slug for the rest of a regular poll cycle, and normal reconciliation resumes after the worker saves and releases it.
+
+### `running/{slug_to_filename(slug)}.lock`
+
+OS-backed per-slug lifetime lock shared by dispatch, reconciliation, repo-lock checks, and orphan recovery. It is acquired before PID inspection/creation and remains held through recovery and the final freshness-checked queue save. Lock files are deliberately left in place after release; their existence alone does not mean a dispatch is active, but a held lock also covers the empty-PID interval before atomic publication.
 
 ### `running/{slug_to_filename(slug)}.done`
 

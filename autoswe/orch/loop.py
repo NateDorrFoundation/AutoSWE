@@ -17,6 +17,9 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
+
+import portalocker
 
 from autoswe.commands.parser import parse_slash_command
 from autoswe.core.config import (
@@ -232,34 +235,124 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _is_task_running(slug: str) -> bool:
-    """Check if a task currently has a PID file for a running process."""
-    pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
-    if not pid_path.exists():
-        return False
+@dataclass
+class _DispatchPidLock:
+    """A dispatch's stable lock handle and its PID ownership metadata."""
+
+    stem: str
+    pid_path: Path
+    lock_file: object
+    owner_pid: int
+
+
+_ACTIVE_DISPATCH_LOCKS: dict[str, _DispatchPidLock] = {}
+_NO_EXPECTED_ENTRY = object()
+
+
+def _pid_lock_path(stem: str) -> Path:
+    # Keep the lock file after release.  Unlinking a lock file can let two
+    # processes lock different inodes and both believe they own the slug.
+    return RUNNING_DIR / f"{stem}.lock"
+
+
+def _release_pid_lock(lock_file) -> None:
     try:
-        pid = int(pid_path.read_text().strip())
-        if _is_pid_alive(pid):
-            return True
-        # Stale PID — clean up
+        portalocker.unlock(lock_file)
+    except Exception:
+        # Closing the descriptor also releases an OS-backed lock.
+        pass
+    finally:
+        lock_file.close()
+
+
+def _acquire_pid_lock(stem: str):
+    """Non-blockingly acquire the stable per-slug lock, if available."""
+    try:
+        RUNNING_DIR.mkdir(parents=True, exist_ok=True)
+        lock_file = _pid_lock_path(stem).open("a+")
+    except OSError:
+        return None
+    try:
+        portalocker.lock(lock_file, portalocker.LOCK_EX | portalocker.LOCK_NB)
+    except (portalocker.LockException, OSError):
+        lock_file.close()
+        return None
+    return lock_file
+
+
+def _pid_state_under_lock(stem: str) -> tuple[str, int | None]:
+    """Inspect a PID while its stable lock is held.
+
+    Returns ``(state, pid)`` where state is ``missing``, ``running``,
+    ``stale``, or ``unknown``.  Stale/corrupt files are removed only while
+    the owner of the stable lock holds it; unknown I/O states fail closed.
+    """
+    pid_path = RUNNING_DIR / f"{stem}.pid"
+    try:
+        raw = pid_path.read_text().strip()
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError):
+        return "unknown", None
+    try:
+        pid = int(raw)
+    except ValueError:
+        try:
+            pid_path.unlink(missing_ok=True)
+        except OSError:
+            return "unknown", None
+        return "stale", None
+    if _is_pid_alive(pid):
+        return "running", pid
+    try:
         pid_path.unlink(missing_ok=True)
+    except OSError:
+        return "unknown", pid
+    return "stale", pid
+
+
+def _is_task_running(slug: str) -> bool:
+    """Check whether a task has a live dispatch or an unverifiable lock."""
+    stem = slug_to_filename(slug)
+    if stem in _ACTIVE_DISPATCH_LOCKS:
+        return True
+    if not RUNNING_DIR.exists():
         return False
-    except (ValueError, FileNotFoundError, OSError):
-        # Corrupt or gone — clean up
-        pid_path.unlink(missing_ok=True)
-        return False
+    lock_file = _acquire_pid_lock(stem)
+    if lock_file is None:
+        # A held lock can precede PID creation, and an inspection error is
+        # not proof that the slug is free.  Defer rather than risk a race.
+        return True
+    try:
+        state, _ = _pid_state_under_lock(stem)
+        return state in ("running", "unknown")
+    finally:
+        _release_pid_lock(lock_file)
 
 
 def _release_dispatch_pid(slug: str) -> None:
-    """Release only the PID owned by this process, if it is still present."""
-    pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
+    """Release only the PID and stable lock owned by this process."""
+    stem = slug_to_filename(slug)
+    active = _ACTIVE_DISPATCH_LOCKS.get(stem)
+    if active is not None and active.owner_pid != os.getpid():
+        return
+    pid_path = active.pid_path if active is not None else RUNNING_DIR / f"{stem}.pid"
     try:
         if pid_path.read_text().strip() != str(os.getpid()):
             return
         pid_path.unlink()
-        log(f"[DISPATCH] Released PID for {slug}")
     except FileNotFoundError:
         pass
+    except (OSError, UnicodeError) as e:
+        dbg.error("release dispatch PID for %s failed: %s", slug, e, exc_info=True)
+        return
+    if active is not None:
+        try:
+            _release_pid_lock(active.lock_file)
+        finally:
+            if _ACTIVE_DISPATCH_LOCKS.get(stem) is active:
+                _ACTIVE_DISPATCH_LOCKS.pop(stem, None)
+    log(f"[DISPATCH] Released PID for {slug}")
 
 
 def _repo_stem_prefix(owner: str, repo: str, provider: str) -> str:
@@ -274,26 +367,152 @@ def _repo_stem_prefix(owner: str, repo: str, provider: str) -> str:
     return f"{vcs.pid_prefix()}{'_'.join(vcs.worktree_path_parts())}_"
 
 
-def _is_repo_locked(owner: str, repo: str, provider: str) -> str | None:
-    """Check if any other issue in this repo is currently running.
+def _is_repo_locked(
+    owner: str,
+    repo: str,
+    provider: str,
+    *,
+    ignore_stem: str | None = None,
+) -> str | None:
+    """Return a live/unverifiable dispatch stem in this repo, if any.
 
-    Returns the stem of the locking PID file, or None.
+    Both ``.pid`` and ``.lock`` files are scanned: a dispatch holds its lock
+    before creating its PID, so a lock-only file is still an active owner.
+    ``ignore_stem`` lets the owner inspect the rest of the repo without
+    mistaking its own lock for contention.
     """
     if not RUNNING_DIR.exists():
         return None
     stem_prefix = _repo_stem_prefix(owner, repo, provider)
-    for pid_path in RUNNING_DIR.iterdir():
-        if pid_path.name.endswith(".pid") and pid_path.stem.startswith(stem_prefix):
-            try:
-                pid = int(pid_path.read_text().strip())
-                if _is_pid_alive(pid):
-                    return pid_path.stem
-                # Dead PID — clean up
-                pid_path.unlink(missing_ok=True)
-            except (ValueError, FileNotFoundError, OSError):
-                # Corrupt/gone — clean up
-                pid_path.unlink(missing_ok=True)
+    stems: dict[str, None] = {}
+    for path in RUNNING_DIR.iterdir():
+        if not path.name.endswith((".pid", ".lock")):
+            continue
+        stem = path.name.rsplit(".", 1)[0]
+        if stem.startswith(stem_prefix) and stem != ignore_stem:
+            stems[stem] = None
+    for stem in stems:
+        if stem in _ACTIVE_DISPATCH_LOCKS:
+            return stem
+        lock_file = _acquire_pid_lock(stem)
+        if lock_file is None:
+            return stem
+        try:
+            state, _ = _pid_state_under_lock(stem)
+            if state in ("running", "unknown"):
+                return stem
+        finally:
+            _release_pid_lock(lock_file)
     return None
+
+
+def _acquire_dispatch_pid(
+    slug: str,
+    owner: str,
+    repo: str,
+    provider: str,
+    expected_entry=_NO_EXPECTED_ENTRY,
+):
+    """Acquire slug/repo ownership and atomically publish this process's PID.
+
+    The stable lock is held before inspecting or replacing a PID.  When
+    ``expected_entry`` is supplied, the fresh queue entry must still match it;
+    this rejects a targeted worker that started and finished between the
+    caller's earlier PID checks.
+    """
+    stem = slug_to_filename(slug)
+    # Preserve the existing test/operator seam and avoid needless lock setup
+    # for an already-known live owner.  The locked state/freshness checks below
+    # remain authoritative for races after this early observation.
+    if _is_task_running(slug):
+        return None
+    lock_file = _acquire_pid_lock(stem)
+    if lock_file is None:
+        return None
+    registered = False
+    try:
+        locked_by = _is_repo_locked(
+            owner, repo, provider, ignore_stem=stem,
+        )
+        if locked_by:
+            log(f"[DISPATCH] {slug} skipped — repo in use by {locked_by}")
+            return None
+
+        state, _ = _pid_state_under_lock(stem)
+        if state in ("running", "unknown"):
+            log(f"[DISPATCH] {slug} skipped — dispatch lock is already held")
+            return None
+
+        if expected_entry is not _NO_EXPECTED_ENTRY:
+            try:
+                fresh_entry = load_queue().get(slug)
+            except Exception as e:
+                dbg.error("dispatch freshness read failed for %s: %s", slug, e, exc_info=True)
+                return None
+            if fresh_entry != expected_entry:
+                log(f"[DISPATCH] {slug} skipped — queue changed during dispatch setup")
+                return None
+
+        pid_path = RUNNING_DIR / f"{stem}.pid"
+        tmp_path = pid_path.with_name(f"{pid_path.name}.{os.getpid()}.tmp")
+        try:
+            # Publish a complete PID via rename; no observer can see an empty
+            # file created by open('x') followed by a separate write.
+            tmp_path.write_text(str(os.getpid()), encoding="utf-8")
+            tmp_path.replace(pid_path)
+        except OSError as e:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            log(f"[ERROR] Failed to create PID file: {e}")
+            return None
+
+        active = _DispatchPidLock(stem, pid_path, lock_file, os.getpid())
+        _ACTIVE_DISPATCH_LOCKS[stem] = active
+        registered = True
+        return active
+    finally:
+        if not registered:
+            _release_pid_lock(lock_file)
+
+
+@contextlib.contextmanager
+def _reconciliation_allowed(slug: str, baseline: dict):
+    """Yield whether a slug can be reconciled from its baseline safely.
+
+    The stable slug lock is held while the queue is re-read.  A targeted
+    dispatch therefore cannot start after the check and before the caller's
+    external write.  A worker that already finished leaves a different fresh
+    queue entry, which also defers the stale cycle snapshot.
+    """
+    stem = slug_to_filename(slug)
+    if stem in _ACTIVE_DISPATCH_LOCKS:
+        yield False
+        return
+    lock_file = _acquire_pid_lock(stem)
+    if lock_file is None:
+        yield False
+        return
+    try:
+        state, _ = _pid_state_under_lock(stem)
+        if state != "missing":
+            # Running, stale, or unknown ownership all require a later cycle;
+            # never reconcile from a snapshot that may belong to a worker.
+            yield False
+            return
+        try:
+            fresh_queue = load_queue()
+        except Exception as e:
+            dbg.error("reconciliation queue read failed for %s: %s", slug, e, exc_info=True)
+            yield False
+            return
+        if fresh_queue.get(slug) != baseline.get(slug):
+            yield False
+            return
+        yield True
+    finally:
+        _release_pid_lock(lock_file)
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +586,7 @@ def _dispatch_task(
     queue: dict,
     now_iso: str,
     persist_callback=None,
+    expected_entry=_NO_EXPECTED_ENTRY,
 ) -> bool:
     """Run a Claude action, emit effects, and apply them.
 
@@ -382,29 +602,10 @@ def _dispatch_task(
     repo = world.task.repo
     issue_num = world.task.issue_number
 
-    RUNNING_DIR.mkdir(parents=True, exist_ok=True)
-    pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
-    if _is_task_running(slug) or _is_repo_locked(owner, repo, provider):
+    if _acquire_dispatch_pid(
+        slug, owner, repo, provider, expected_entry=expected_entry,
+    ) is None:
         log(f"[DISPATCH] {slug} skipped — dispatch lock is already held")
-        return False
-    try:
-        # O_EXCL via Path.open('x') prevents two pollers from both believing
-        # they acquired the lock and overwriting each other's PID.
-        with pid_path.open("x", encoding="utf-8") as pid_file:
-            pid_file.write(str(os.getpid()))
-    except FileExistsError:
-        if _is_task_running(slug):
-            log(f"[DISPATCH] {slug} already running, skipping")
-            return False
-        # A stale/corrupt PID was removed by _is_task_running; retry once.
-        try:
-            with pid_path.open("x", encoding="utf-8") as pid_file:
-                pid_file.write(str(os.getpid()))
-        except OSError as e:
-            log(f"[ERROR] Failed to create PID file: {e}")
-            return False
-    except OSError as e:
-        log(f"[ERROR] Failed to create PID file: {e}")
         return False
     log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
 
@@ -693,13 +894,19 @@ def _post_pending_welcomes(
     silent_reporting: bool,
     active_slugs: set | None = None,
     skip_slugs: set | None = None,
+    baseline: dict | None = None,
+    deferred_slugs: set | None = None,
+    freshness_slugs: set | None = None,
 ) -> None:
     """Post welcome comments to newly discovered issues that don't have one yet.
 
     *active_slugs* — set of slugs currently open in the API.  When provided,
     stale queue entries (issues closed on the platform between runs) are
     skipped so we don't post welcome comments to closed issues.  *skip_slugs*
-    contains active dispatches deferred for this cycle.
+    contains active dispatches deferred for this cycle.  When *baseline* is
+    supplied, the post is guarded by a fresh queue read and the same per-slug
+    lock used by dispatch; *freshness_slugs* records successful guards for the
+    final authoritative save check.
     """
     for slug, task in list(queue.items()):
         if skip_slugs and slug in skip_slugs:
@@ -730,7 +937,17 @@ def _post_pending_welcomes(
 
             slash_cmd, guidance, _branch = slash_result if slash_result else (None, None, None)
             body = _build_welcome_comment(slash_cmd or "", guidance or "", task["id"], bot_name=bot_name)
-            welcome_id = tracker.post_comment(issue_num, body)
+            if baseline is None:
+                welcome_id = tracker.post_comment(issue_num, body)
+            else:
+                with _reconciliation_allowed(slug, baseline) as allowed:
+                    if not allowed:
+                        if deferred_slugs is not None:
+                            deferred_slugs.add(slug)
+                        continue
+                    if freshness_slugs is not None:
+                        freshness_slugs.add(slug)
+                    welcome_id = tracker.post_comment(issue_num, body)
             task["suppress_welcome"] = True
             if welcome_id:
                 task["welcome_comment_id"] = welcome_id
@@ -767,7 +984,9 @@ def _recover_orphaned_worktrees(
         "log_only" — log but take no git action.
 
     ``skip_slugs`` contains slugs observed with a live dispatch before recovery.
-    They are left untouched for the rest of this poll cycle.
+    They are left untouched for the rest of this poll cycle.  The per-slug
+    stable lock remains held through recovery so a new targeted dispatch
+    cannot start between stale cleanup and the recovery writes.
     """
     if not RUNNING_DIR.exists():
         return
@@ -777,116 +996,128 @@ def _recover_orphaned_worktrees(
     for slug, task in list(queue.items()):
         if skip_slugs and slug in skip_slugs:
             continue
-        pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
-        if not pid_path.exists():
+        stem = slug_to_filename(slug)
+        if stem in _ACTIVE_DISPATCH_LOCKS:
             continue
-
+        lock_file = _acquire_pid_lock(stem)
+        if lock_file is None:
+            # A live writer may be between lock acquisition and PID creation.
+            continue
         try:
-            pid = int(pid_path.read_text().strip())
-        except (ValueError, OSError):
-            pid_path.unlink(missing_ok=True)
-            continue
+            state, pid = _pid_state_under_lock(stem)
+            if state in ("missing", "running", "unknown"):
+                continue
+            if pid is None:
+                # Corrupt PID was cleaned under the lock; there is no valid
+                # orphaned dispatch to recover.
+                continue
+            log(f"[RECOVER] {slug}: cleared stale PID {pid}")
+            _recover_orphaned_worktree(cfg, repos_cfg, slug, task, policy)
+        finally:
+            _release_pid_lock(lock_file)
 
-        if _is_pid_alive(pid):
-            continue  # live dispatch owns this entry
 
-        # Dead PID — orphaned interrupted dispatch
-        pid_path.unlink(missing_ok=True)
-        log(f"[RECOVER] {slug}: cleared stale PID {pid}")
+def _recover_orphaned_worktree(
+    cfg: dict,
+    repos_cfg: dict,
+    slug: str,
+    task: dict,
+    policy: str,
+) -> None:
+    """Run recovery for one stale PID while the caller holds its slug lock."""
+    owner = task.get("owner")
+    repo = task.get("repo")
+    issue_num = task.get("issue_number")
+    provider = task.get("provider", "github")
 
-        owner = task.get("owner")
-        repo = task.get("repo")
-        issue_num = task.get("issue_number")
-        provider = task.get("provider", "github")
+    if not (owner and repo and issue_num):
+        return
 
-        if not (owner and repo and issue_num):
-            continue
+    # Reset any running status so decide() will re-dispatch
+    current_status = task.get("autoswe_status")
+    if current_status in RUNNING_STATUSES:
+        task["autoswe_status"] = "pending"
+        log(f"[RECOVER] {slug}: reset status {current_status!r} → 'pending'")
 
-        # Reset any running status so decide() will re-dispatch
-        current_status = task.get("autoswe_status")
-        if current_status in RUNNING_STATUSES:
-            task["autoswe_status"] = "pending"
-            log(f"[RECOVER] {slug}: reset status {current_status!r} → 'pending'")
+    if policy == "log_only":
+        log(f"[RECOVER] {slug}: policy=log_only, skipping worktree recovery")
+        return
 
-        if policy == "log_only":
-            log(f"[RECOVER] {slug}: policy=log_only, skipping worktree recovery")
-            continue
+    # Deferred worktree imports (avoids circular dependency at module load)
+    try:
+        from autoswe.vcs.worktree import (
+            commit_and_push,
+            ensure_clone,
+            is_dirty,
+            reset_clean,
+            worktree_path,
+        )
+    except ImportError:
+        dbg.error("recover: worktree module unavailable for %s", slug, exc_info=True)
+        return
 
-        # Deferred worktree imports (avoids circular dependency at module load)
+    wt = worktree_path(owner, repo, issue_num, cfg, provider)
+    if not wt.exists():
+        log(f"[RECOVER] {slug}: worktree {wt} does not exist, skipping")
+        return
+
+    if not is_dirty(wt):
+        log(f"[RECOVER] {slug}: worktree clean, nothing to recover")
+        return
+
+    try:
+        # Pass the task's provider so that a repos_cfg lookup miss
+        # (two-part key for a three-part Azure repo) does not silently
+        # fall back to the GitHub default (issue #173 F-16).
+        repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg, provider=provider)
+    except Exception as e:
+        dbg.error("recover: build_repo_cfg failed for %s: %s", slug, e, exc_info=True)
+        log(f"[RECOVER] {slug}: could not build repo_cfg: {e}")
+        return
+
+    repo_override = repos_cfg.get(f"{owner}/{repo}", {})
+    base_branch = repo_override.get("base_branch", "main")
+
+    if policy == "discard":
         try:
-            from autoswe.vcs.worktree import (
-                commit_and_push,
-                ensure_clone,
-                is_dirty,
-                reset_clean,
-                worktree_path,
-            )
-        except ImportError:
-            dbg.error("recover: worktree module unavailable for %s", slug, exc_info=True)
-            continue
-
-        wt = worktree_path(owner, repo, issue_num, cfg, provider)
-        if not wt.exists():
-            log(f"[RECOVER] {slug}: worktree {wt} does not exist, skipping")
-            continue
-
-        if not is_dirty(wt):
-            log(f"[RECOVER] {slug}: worktree clean, nothing to recover")
-            continue
-
-        try:
-            # Pass the task's provider so that a repos_cfg lookup miss
-            # (two-part key for a three-part Azure repo) does not silently
-            # fall back to the GitHub default (issue #173 F-16).
-            repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg, provider=provider)
+            from autoswe.providers.factory import get_vcs as _get_vcs
+            branch = _get_vcs(repo_cfg).branch_name(issue_num)
+            reset_clean(wt, branch)
+            log(f"[RECOVER] {slug}: discarded orphaned changes")
         except Exception as e:
-            dbg.error("recover: build_repo_cfg failed for %s: %s", slug, e, exc_info=True)
-            log(f"[RECOVER] {slug}: could not build repo_cfg: {e}")
-            continue
+            dbg.error("recover: discard failed for %s: %s", slug, e, exc_info=True)
+            log(f"[RECOVER] {slug}: discard failed: {e}")
+        return
 
-        repo_override = repos_cfg.get(f"{owner}/{repo}", {})
-        base_branch = repo_override.get("base_branch", "main")
+    # Default policy: commit + push
+    try:
+        token = os.environ.get("PAT", "") or repo_cfg.get("pat", "")
+        ensure_clone(owner, repo, token, cfg, base_branch=base_branch, provider=provider)
+        msg = f"autoswe: recovered orphaned changes from interrupted run (issue #{issue_num})"
+        commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg)
+        log(f"[RECOVER] {slug}: committed and pushed orphaned changes")
+    except Exception as e:
+        dbg.error("recover: commit_and_push failed for %s: %s", slug, e, exc_info=True)
+        log(f"[RECOVER] {slug}: commit_and_push failed: {e}")
+        return
 
-        if policy == "discard":
-            try:
-                from autoswe.providers.factory import get_vcs as _get_vcs
-                branch = _get_vcs(repo_cfg).branch_name(issue_num)
-                reset_clean(wt, branch)
-                log(f"[RECOVER] {slug}: discarded orphaned changes")
-            except Exception as e:
-                dbg.error("recover: discard failed for %s: %s", slug, e, exc_info=True)
-                log(f"[RECOVER] {slug}: discard failed: {e}")
-            continue
-
-        # Default policy: commit + push
-        try:
-            token = os.environ.get("PAT", "") or repo_cfg.get("pat", "")
-            ensure_clone(owner, repo, token, cfg, base_branch=base_branch, provider=provider)
-            msg = f"autoswe: recovered orphaned changes from interrupted run (issue #{issue_num})"
-            commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg)
-            log(f"[RECOVER] {slug}: committed and pushed orphaned changes")
-        except Exception as e:
-            dbg.error("recover: commit_and_push failed for %s: %s", slug, e, exc_info=True)
-            log(f"[RECOVER] {slug}: commit_and_push failed: {e}")
-            continue
-
-        # Best-effort recovery comment
-        try:
-            tracker = get_tracker(repo_cfg)
-            branch = get_vcs(repo_cfg).branch_name(issue_num)
-            recovery_comment_id = tracker.post_comment(
-                issue_num,
-                f"**autoSWE recovery**: found orphaned changes from an interrupted run "
-                f"— committed and pushed them to `{branch}`."
-                f"{AUTOSWE_BOT_FOOTER}",
-            )
-            # Record the ID so the recovery comment is never mistaken for a user
-            # reply (same rationale as the dispatch-error path, issue #236).
-            # `task` is queue[slug]; persisted by the cycle's save_queue().
-            record_bot_comment_id(task, recovery_comment_id)
-        except Exception as e:
-            dbg.error("recover: comment post failed for %s: %s", slug, e, exc_info=True)
-            log(f"[RECOVER] {slug}: recovery comment failed: {e}")
+    # Best-effort recovery comment
+    try:
+        tracker = get_tracker(repo_cfg)
+        branch = get_vcs(repo_cfg).branch_name(issue_num)
+        recovery_comment_id = tracker.post_comment(
+            issue_num,
+            f"**autoSWE recovery**: found orphaned changes from an interrupted run "
+            f"— committed and pushed them to `{branch}`."
+            f"{AUTOSWE_BOT_FOOTER}",
+        )
+        # Record the ID so the recovery comment is never mistaken for a user
+        # reply (same rationale as the dispatch-error path, issue #236).
+        # `task` is queue[slug]; persisted by the cycle's save_queue().
+        record_bot_comment_id(task, recovery_comment_id)
+    except Exception as e:
+        dbg.error("recover: comment post failed for %s: %s", slug, e, exc_info=True)
+        log(f"[RECOVER] {slug}: recovery comment failed: {e}")
 
 
 def poll(cfg: dict, mode: str = "full", repo_filter: str | None = None) -> int:
@@ -956,6 +1187,22 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # that slug afterward.
     deferred_slugs = {slug for slug in queue if _is_task_running(slug)}
     queue_baseline = deepcopy(queue)
+    # Slugs that dispatched or performed a guarded external write need a
+    # second freshness check before the final queue save.  The baseline is
+    # advanced after our own successful dispatch persistence so normal
+    # post-dispatch label mirroring is not mistaken for a targeted worker.
+    freshness_slugs: set[str] = set()
+
+    def refresh_queue_baseline(slug: str) -> None:
+        try:
+            fresh_queue = load_queue()
+        except Exception as e:
+            dbg.error("queue baseline refresh failed for %s: %s", slug, e, exc_info=True)
+            return
+        if slug in fresh_queue:
+            queue_baseline[slug] = deepcopy(fresh_queue[slug])
+        else:
+            queue_baseline.pop(slug, None)
 
     if run_actions and cfg.get("WORKTREE_DIR"):
         _recover_orphaned_worktrees(
@@ -1081,8 +1328,12 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
             # welcome comment can be written for an active slug.
             for slug in list(queue):
                 defer_if_running(slug)
-            _post_pending_welcomes(queue, repos_cfg, cfg, bot_name, silent_reporting,
-                                   active_slugs=active_slugs, skip_slugs=deferred_slugs)
+            _post_pending_welcomes(
+                queue, repos_cfg, cfg, bot_name, silent_reporting,
+                active_slugs=active_slugs, skip_slugs=deferred_slugs,
+                baseline=queue_baseline, deferred_slugs=deferred_slugs,
+                freshness_slugs=freshness_slugs,
+            )
 
         # --- Phase 1: Process open issues ---
         for issue_number, api in api_states.items():
@@ -1140,15 +1391,22 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
             # Dispatch
             tasks_processed += 1
             dispatched_this_cycle.add(slug)
+            freshness_slugs.add(slug)
+            # Compare against the last durable state, not the in-memory
+            # normalization/sync updates made above.  A targeted worker that
+            # started and finished since the cycle baseline changes this entry.
+            expected_entry = deepcopy(queue_baseline.get(slug))
 
             def persist_dispatch_entry(entry, slug=slug):
                 # Keep this entry durable before _dispatch_task drops its PID.
-                save_queue({slug: entry})
+                save_queue({slug: entry}, baseline=queue_baseline)
+                refresh_queue_baseline(slug)
 
             try:
                 dispatch_result = _dispatch_task(
                     pt, action, tracker, repo_cfg, provider, cfg, queue, now_iso,
                     persist_callback=persist_dispatch_entry,
+                    expected_entry=expected_entry,
                 )
                 if dispatch_result is False:
                     # The lock may have appeared after the earlier gate check.
@@ -1175,7 +1433,8 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 )
                 # Error transitions are durable too; do not leave a window in
                 # which a fresh poller can read the pre-error running state.
-                save_queue({slug: queue[slug]})
+                save_queue({slug: queue[slug]}, baseline=queue_baseline)
+                refresh_queue_baseline(slug)
                 _release_dispatch_pid(slug)
 
         # --- Observability: per-repo comment-fetch summary ---
@@ -1275,7 +1534,14 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                             if defer_if_running(slug):
                                 continue
                             try:
-                                tracker.set_status(task_entry["issue_number"], f"autoswe:{closed_status}")
+                                with _reconciliation_allowed(slug, queue_baseline) as allowed:
+                                    if not allowed:
+                                        deferred_slugs.add(slug)
+                                        continue
+                                    freshness_slugs.add(slug)
+                                    tracker.set_status(
+                                        task_entry["issue_number"], f"autoswe:{closed_status}"
+                                    )
                             except RuntimeError as e:
                                 log(f"[WARN] {slug}: could not set closed-status tag {closed_status!r}: {e}")
                             log(f"[CLOSED] {slug} — issue closed on platform, marking {closed_status}")
@@ -1346,7 +1612,12 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 if defer_if_running(slug):
                     continue
                 try:
-                    tracker.clear_status(task_entry["issue_number"])
+                    with _reconciliation_allowed(slug, queue_baseline) as allowed:
+                        if not allowed:
+                            deferred_slugs.add(slug)
+                            continue
+                        freshness_slugs.add(slug)
+                        tracker.clear_status(task_entry["issue_number"])
                 except RuntimeError as e:
                     log(
                         f"[WARN] {slug}: could not clear stale status label "
@@ -1380,9 +1651,14 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                     if defer_if_running(slug):
                         continue
                     try:
-                        tracker.set_status(
-                            task_entry["issue_number"], f"autoswe:{qs}"
-                        )
+                        with _reconciliation_allowed(slug, queue_baseline) as allowed:
+                            if not allowed:
+                                deferred_slugs.add(slug)
+                                continue
+                            freshness_slugs.add(slug)
+                            tracker.set_status(
+                                task_entry["issue_number"], f"autoswe:{qs}"
+                            )
                     except RuntimeError as e:
                         log(f"[WARN] {slug}: could not mirror status tag {qs!r}: {e}")
 
@@ -1427,11 +1703,36 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     protected_slugs = deferred_slugs | {
         slug for slug in queue if _is_task_running(slug)
     }
-    save_queue(
-        queue,
-        baseline=queue_baseline,
-        protected_slugs=protected_slugs,
-    )
+    # Recheck every slug that dispatched or performed a guarded write.  Hold
+    # each successfully acquired slug lock through save_queue(): a targeted
+    # worker cannot start after this final freshness check and race the save.
+    with contextlib.ExitStack() as stack:
+        for slug in freshness_slugs:
+            stem = slug_to_filename(slug)
+            lock_file = _acquire_pid_lock(stem)
+            if lock_file is None:
+                protected_slugs.add(slug)
+                continue
+            stack.callback(_release_pid_lock, lock_file)
+            try:
+                state, _ = _pid_state_under_lock(stem)
+                fresh_queue = load_queue()
+            except Exception as e:
+                dbg.error("final queue freshness check failed for %s: %s", slug, e, exc_info=True)
+                protected_slugs.add(slug)
+                continue
+            if (
+                state != "missing"
+                or fresh_queue.get(slug) != queue_baseline.get(slug)
+            ):
+                # A worker finished between earlier checks, or its PID is
+                # stale/unknown; preserve the authoritative on-disk entry.
+                protected_slugs.add(slug)
+        save_queue(
+            queue,
+            baseline=queue_baseline,
+            protected_slugs=protected_slugs,
+        )
 
     return tasks_processed
 

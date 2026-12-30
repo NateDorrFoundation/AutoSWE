@@ -55,9 +55,14 @@ def _agents_md_tracked(wt: Path) -> bool:
     """
     from autoswe.vcs.worktree import _is_worktree_root, _run
 
-    if not _is_worktree_root(wt):
-        # Not a worktree root (or Git is unavailable): use the documented
-        # plain-existence fallback instead of querying a parent repository.
+    try:
+        root = _is_worktree_root(wt)
+    except Exception:
+        root = None
+    if root is not True:
+        # A confirmed non-root and an unknown Git result both use the
+        # documented plain-existence fallback.  Never query a parent
+        # repository when the supplied path was not confirmed as the root.
         return True
 
     try:

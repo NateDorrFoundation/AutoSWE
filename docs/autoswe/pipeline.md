@@ -10,7 +10,7 @@ autoSWE runs from cron. Each run does two things, in order:
 
 Labels (`autoswe:*`) are written at the end of each step so a human can see state. They are never read back to decide anything.
 
-A regular poll cycle defers any slug with a live dispatch PID for the whole cycle. It does not make decisions, dispatch, reconcile, or write labels for that slug from its old snapshot; unrelated slugs continue normally. The next cycle can reconcile the slug after the targeted worker has saved its result and released the lock.
+A regular poll cycle defers any slug with a live dispatch or unverifiable per-slug lock for the whole cycle. It does not make decisions, dispatch, reconcile, or write labels for that slug from its old snapshot; unrelated slugs continue normally. Guarded external writes re-read the queue under the same slug lock, and the final save repeats that freshness check while holding the lock, so a targeted worker that starts and finishes between PID checks cannot leave stale labels or queue writes. The next cycle can reconcile the slug after the targeted worker has saved its result and released the lock.
 
 ```
 CRON (e.g. every 10 min)
@@ -22,12 +22,12 @@ CRON (e.g. every 10 min)
             1. For each repo: read_api()            # provider → ApiState
             2. For each issue: decide(World)        # Layer A — World → Action
             3. For each non-noop Action:
-               a. acquire PID file                   # concurrency gate
+               a. acquire slug lock + publish PID    # concurrency gate
                b. set RUNNING status (planning/fixing/etc)
                c. run(action, world)                # Layer B — agent handler (backend dispatch)
                d. emit(action, result, world)       # Layer C — Action+Result → Effects
                e. apply_effect() per effect          # adapter → API calls
-               f. save dispatch entry; release PID file
+               f. save dispatch entry; release owned PID/lock
             4. Backfill bot_comment_ids              # self-heal first poll after wipe
             5. gh_closed detection & label mirror
             5b. auto-purge gone remote branches      # opt-in: AUTO_PURGE_BRANCHES
@@ -174,4 +174,4 @@ After all dispatches in a cycle:
 
 5. **Welcome comments** — `_post_pending_welcomes()` posts the welcome message to newly discovered issues, capturing the returned comment ID in `welcome_comment_id` and `bot_comment_ids`. Deferred active slugs are skipped.
 
-6. **Concurrency-safe queue persistence** — The cycle keeps a deep copy of its starting queue and a set of deferred active slugs. The final `save_queue()` skips deferred entries, leaves entries unchanged from the baseline alone, and merges only changed fields for other entries into the latest locked on-disk state. Thus an old `planned` snapshot cannot overwrite a targeted worker's `fixed`/`error` transition or advance old command watermarks. `bot_comment_ids` remains a union of both writers. If a slug was absent from the baseline but appears concurrently on disk, its fresh entry is preserved rather than overwritten wholesale. A slug deferred during this cycle is intentionally left for the next cycle even if its PID disappears mid-cycle.
+6. **Concurrency-safe queue persistence** — The cycle keeps a deep copy of its starting queue and a set of deferred active slugs. The final `save_queue()` skips deferred entries, leaves entries unchanged from the baseline alone, and merges only changed fields for other entries into the latest locked on-disk state. Thus an old `planned` snapshot cannot overwrite a targeted worker's `fixed`/`error` transition or advance old command watermarks. `bot_comment_ids` remains a union of both writers. If a slug was absent from the baseline but appears concurrently on disk, its fresh entry is preserved rather than overwritten wholesale. A slug deferred during this cycle is intentionally left for the next cycle even if its PID disappears mid-cycle. External label/comment writes use a fresh queue read under the per-slug lock, and dispatched slugs advance that baseline only after their own state is durable. A changed field is overwritten only while on-disk state still matches the baseline; legacy entries therefore cannot have a materialized `autoswe_status=None` erase a concurrent `fixed` state.

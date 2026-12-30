@@ -89,6 +89,11 @@ def save_queue(
     creation is concurrent.  With no baseline fields to compare safely, the
     fresh on-disk entry is preserved instead of overwritten wholesale.
 
+    A changed field is overwritten only while the fresh on-disk value still
+    matches its baseline.  Fields absent from a legacy baseline are added only
+    when absent on disk, preventing materialized defaults (for example
+    ``autoswe_status=None``) from erasing a concurrent terminal state.
+
     Without ``baseline`` the original whole-entry merge behavior is retained
     for callers outside the poll cycle.  In both modes, ``bot_comment_ids`` is
     append-only and is unioned with the latest value so concurrent comment
@@ -128,10 +133,28 @@ def save_queue(
                 # Preserve explicit removals unless another writer changed
                 # the same field after our baseline was taken.
                 for key, old_value in base.items():
-                    if key not in entry and merged.get(key) == old_value:
+                    if (
+                        key not in entry
+                        and key in merged
+                        and merged[key] == old_value
+                    ):
                         merged.pop(key, None)
                 for key, value in entry.items():
-                    if key not in base or value != base[key]:
+                    if key in base:
+                        # A caller may overwrite a field only while the fresh
+                        # on-disk value still equals the baseline.  If another
+                        # writer changed (or removed) it, its value wins.
+                        if (
+                            value != base[key]
+                            and key in merged
+                            and merged[key] == base[key]
+                        ):
+                            merged[key] = value
+                    elif key not in merged:
+                        # A field absent from a legacy baseline is not evidence
+                        # that the field is new on disk.  In particular, do not
+                        # materialize ``autoswe_status=None`` over a concurrent
+                        # terminal status.  Only add fields missing on disk.
                         merged[key] = value
 
             if on_disk is not None:

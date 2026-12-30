@@ -124,6 +124,30 @@ class TestRepoLockContention:
         assert not (running_dir / "gh_owner_repo_42.pid").exists()
 
 
+def test_locked_empty_pid_is_not_cleaned(running_dir, monkeypatch):
+    """A writer paused between open and write still owns its PID slot."""
+    import portalocker
+
+    import autoswe.orch.loop as loop_mod
+
+    slug = "gh:o_r_1"
+    stem = "gh_o_r_1"
+    pid_path = running_dir / f"{stem}.pid"
+    lock_path = running_dir / f"{stem}.lock"
+    with lock_path.open("a+") as lock_file:
+        portalocker.lock(lock_file, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        # Simulate the vulnerable interval: the file exists but has no PID
+        # contents yet.  Another poller must not unlink it while this lock is
+        # held, even though parsing the empty file would fail.
+        pid_path.write_text("")
+        assert loop_mod._is_task_running(slug) is True
+        assert pid_path.exists()
+
+    # Once the writer releases the lock, ordinary stale/corrupt cleanup resumes.
+    assert loop_mod._is_task_running(slug) is False
+    assert not pid_path.exists()
+
+
 # ---------------------------------------------------------------------------
 # MAX_CONCURRENT gate
 # ---------------------------------------------------------------------------

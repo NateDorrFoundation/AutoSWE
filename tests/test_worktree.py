@@ -974,6 +974,24 @@ def test_ensure_worktree_unchanged_ignores_parent_repository(tmp_path):
     assert artifact.read_text() == "keep me"
 
 
+def test_ensure_worktree_unchanged_git_failure_is_explicit(tmp_path, monkeypatch):
+    """Unknown Git inspection must not silently disable the rollback backstop."""
+    import autoswe.vcs.worktree as wt
+
+    artifact = tmp_path / "artifact.txt"
+    artifact.write_text("keep me")
+
+    def fail_root_inspection(args, cwd=None, check=True):
+        if "--show-toplevel" in args:
+            raise RuntimeError("simulated git inspection failure")
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(wt, "_run", fail_root_inspection)
+    with pytest.raises(RuntimeError, match="Could not verify worktree root"):
+        wt.ensure_worktree_unchanged(tmp_path, "abc123")
+    assert artifact.read_text() == "keep me"
+
+
 def test_ensure_worktree_unchanged_rolls_back_uncommitted_edit(tmp_path):
     """Dirty worktree (status --porcelain non-empty), HEAD unchanged → rollback.
 

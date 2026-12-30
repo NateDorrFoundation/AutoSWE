@@ -84,23 +84,43 @@ def _run(args: list, cwd: Path | None = None, check: bool = True) -> subprocess.
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=check, **GIT_TEXT_ARGS)
 
 
-def _is_worktree_root(wt: Path) -> bool:
-    """Return whether Git treats *wt* as the top-level worktree.
+def _is_worktree_root(wt: Path) -> bool | None:
+    """Classify whether Git treats *wt* as the top-level worktree.
 
-    Git otherwise discovers a parent repository when ``wt`` is an ordinary
-    nested directory.  Cleanup and index queries must never operate on that
-    repository, so an unconfirmed or different root fails closed.
+    ``True`` means the supplied path is the root, ``False`` means Git
+    confirmed that it is not (including a nested directory in a parent
+    repository), and ``None`` means the result is unknown because Git or path
+    inspection failed.  Cleanup must never confuse those last two states:
+    only a confirmed non-root is a harmless no-op.
     """
+    try:
+        if not wt.exists():
+            return False
+    except OSError:
+        return None
     try:
         result = _run(
             ["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
             check=False,
         )
-        if result.returncode != 0 or not result.stdout.strip():
-            return False
-        return Path(result.stdout.strip()).resolve() == wt.resolve()
     except Exception:
-        return False
+        return None
+    if result.returncode != 0:
+        stderr = str(result.stderr or "").lower()
+        if "not a git repository" in stderr:
+            return False
+        return None
+    try:
+        output = result.stdout.strip()
+        if not output:
+            # A successful probe with no root path is not a confirmed root.
+            # A directory without a .git entry is nevertheless confirmed not
+            # to be a worktree root (including synthetic/non-repository fake
+            # worktrees); if .git exists, the empty result remains unknown.
+            return False if not (wt / ".git").exists() else None
+        return Path(output).resolve() == wt.resolve()
+    except Exception:
+        return None
 
 
 # Lines written to the shared repo-local git exclude. These keep build
@@ -503,10 +523,18 @@ def ensure_worktree_unchanged(wt: Path, head_before: str | None) -> bool:
     synced clean by the orchestrator before a phase, so anything found here
     is an agent edit.
 
-    Returns True if a rollback was performed, False if the worktree was clean.
+    Returns True if a rollback was performed, False if the worktree was clean
+    or *wt* is confirmed not to be a worktree root.  Raises ``RuntimeError``
+    when Git cannot establish the root: silently skipping rollback in that
+    case would hide a possible agent edit.
     """
-    if not _is_worktree_root(wt):
+    root = _is_worktree_root(wt)
+    if root is False:
         return False
+    if root is None:
+        raise RuntimeError(
+            f"Could not verify worktree root for {wt}; read-only rollback aborted"
+        )
 
     head_after = _run(
         ["git", "-C", str(wt), "rev-parse", "HEAD"], check=False

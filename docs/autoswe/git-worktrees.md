@@ -98,6 +98,10 @@ Strategy is controlled by `cfg["SYNC_STRATEGY"]` (default: `"merge"`). If `base_
 6. On success → `git push --force-with-lease origin <branch>`, return `{"synced": True, "conflict": False, "branch": ..., "ahead": N}`
 7. On conflict → leave worktree in rebase-in-progress state, return `{"synced": False, "conflict": True, "branch": ..., "conflict_files": [...], "rebase": True}`
 
+## Read-only rollback root verification
+
+`ensure_worktree_unchanged()` never runs cleanup in a nested directory that merely discovers a parent repository. `_is_worktree_root()` distinguishes a confirmed root (`True`), a confirmed non-root (`False`), and an unknown Git/path inspection result (`None`). A confirmed non-root is a no-op; an unknown result raises `RuntimeError` so the read-only phase fails visibly instead of silently skipping rollback. The initializer uses the same root check and retains its plain-file fallback for non-roots and unknown Git state without querying a parent repository.
+
 ## Remote Ref Checks
 
 ### `remote_branch_exists(main, branch)` / `remote_branch_exists_on(wt, branch)` / `remote_default_branch(wt)`

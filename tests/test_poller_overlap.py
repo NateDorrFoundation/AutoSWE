@@ -113,6 +113,9 @@ def _install_fakes(monkeypatch, tracker, api_state, on_read=None):
         return {1: api_state}
 
     monkeypatch.setattr(loop_mod, "read_api", fake_read_api)
+    # Keep overlap tests offline even when CI_WATCH is enabled in the host
+    # environment.  These tests exercise queue/PID reconciliation, not CI.
+    monkeypatch.setattr(loop_mod, "read_ci", lambda *args, **kwargs: None)
     decisions = []
 
     def fake_decide(world):
@@ -248,6 +251,38 @@ def test_heal_rechecks_deferral_immediately_before_clear(
     assert tracker.clear_writes == []
     assert tracker.status_writes == []
     assert queue[SLUG]["autoswe_status"] == "fixed"
+    assert load_queue()[SLUG]["autoswe_status"] == "fixed"
+
+
+def test_reconciliation_rereads_queue_after_worker_finishes_between_checks(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.unlink()
+    tracker = _Tracker()
+
+    def complete_targeted_worker():
+        # Simulate a targeted worker starting and finishing entirely between
+        # the regular poller's PID checks.  Its terminal queue write is the
+        # authoritative state; no live PID remains for the later checks.
+        pid_path.write_text(str(os.getpid()))
+        with LockedQueue() as lq:
+            lq.queue[SLUG].update({
+                "autoswe_status": "fixed",
+                "last_dispatched_command": "/fix",
+                "last_dispatched_command_id": 11,
+                "last_consumed_reply_id": 11,
+            })
+        pid_path.unlink()
+
+    _install_fakes(
+        monkeypatch, tracker, _api_state("fixing"), complete_targeted_worker,
+    )
+
+    loop_mod.poll(_cfg(tmp_path), mode="sync", repo_filter="owner/repo")
+
+    assert tracker.status_writes == []
+    assert tracker.clear_writes == []
     assert load_queue()[SLUG]["autoswe_status"] == "fixed"
 
 
