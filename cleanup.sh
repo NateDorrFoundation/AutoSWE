@@ -37,7 +37,7 @@ get_children() {
 ts "============================================================"
 ts "  autoSWE FULL RESET - cleaning up stuck poller state"
 ts "============================================================"
-ts "WARNING: this script will kill ALL `claude` and `node` processes,"
+ts "WARNING: this script will kill ALL 'claude' and 'node' processes,"
 ts "         including any interactive Claude Code session."
 
 # -- Counters -------------------------------------------------------------------

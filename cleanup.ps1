@@ -13,7 +13,7 @@
 
 $ErrorActionPreference = "SilentlyContinue"
 
-$SCRIPT_DIR = Split-Path $MyInvocation.MyDefinition.Path -Parent
+$SCRIPT_DIR = $PSScriptRoot
 $AUTOSWE_DIR = if ($env:AUTOSWE_DIR) { $env:AUTOSWE_DIR } else { $SCRIPT_DIR }
 $RUNNING_DIR = Join-Path $AUTOSWE_DIR "running"
 $LOGFILE     = Join-Path $AUTOSWE_DIR "logs\cleanup.log"

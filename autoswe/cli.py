@@ -75,6 +75,9 @@ def main():
 
 def _cmd_poller(args, cfg):
     drain = getattr(args, "drain", False)
+    max_cycles = getattr(args, "max_cycles", None)
+    if max_cycles is not None:
+        cfg = {**cfg, "MAX_DRAIN_CYCLES": max_cycles}
     mode = "drain" if drain else "full"
     tasks_processed = orch_poll(cfg, mode=mode)
     if not drain:

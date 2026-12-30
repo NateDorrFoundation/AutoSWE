@@ -47,6 +47,33 @@ def test_poller_drain_calls_once():
     mock_poll.assert_called_with(cfg, mode="drain")
 
 
+def test_poller_max_cycles_overrides_cfg_without_mutation():
+    """--max-cycles sets MAX_DRAIN_CYCLES in the cfg passed to orch_poll without mutating input cfg."""
+    cfg = {"MAX_DRAIN_CYCLES": 50}
+    args = Namespace(drain=True, max_cycles=7)
+
+    with patch("autoswe.cli.orch_poll", return_value=0) as mock_poll:
+        from autoswe.cli import _cmd_poller
+        _cmd_poller(args, cfg)
+
+    assert cfg["MAX_DRAIN_CYCLES"] == 50
+    mock_poll.assert_called_once_with({"MAX_DRAIN_CYCLES": 7}, mode="drain")
+
+
+def test_poller_max_cycles_none_leaves_cfg_unchanged():
+    """When max_cycles is None, cfg is passed through unchanged."""
+    cfg = {"MAX_DRAIN_CYCLES": 50}
+    args = Namespace(drain=True, max_cycles=None)
+
+    with patch("autoswe.cli.orch_poll", return_value=0) as mock_poll:
+        from autoswe.cli import _cmd_poller
+        _cmd_poller(args, cfg)
+
+    passed_cfg = mock_poll.call_args[0][0]
+    assert passed_cfg is cfg
+    assert passed_cfg["MAX_DRAIN_CYCLES"] == 50
+
+
 def test_sync_calls_poll_sync_mode():
     """The sync command calls orch_poll in sync-only mode."""
     cfg = {}
