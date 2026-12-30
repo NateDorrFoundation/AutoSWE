@@ -2047,3 +2047,25 @@ def test_query_agy_version_swallows_undecodable_output(monkeypatch):
 
     monkeypatch.setattr(agy_mod.subprocess, "run", boom)
     assert agy_mod._query_agy_version(["/usr/bin/agy", "--version"]) is None
+
+
+def test_stdout_overflow_logs_stream_stats_summary(monkeypatch):
+    """stdout exceeding _MAX_STREAM_BYTES logs event-type summary and sets subtype='error'."""
+    line = (
+        json.dumps({"type": "tool_step", "tool_name": "grep", "output": "x" * 2048})
+        + "\n"
+    ).encode("utf-8")
+    proc = _MockProcess(stdout=line)
+    logged: list[str] = []
+
+    monkeypatch.setattr(agy_mod, "_MAX_STREAM_BYTES", 256)
+    monkeypatch.setattr(agy_mod, "log", logged.append)
+    result, _ = _full_run(_spec(), proc)
+
+    assert result.subtype == "error"
+    assert result.ok is False
+    overflow_lines = [m for m in logged if "stdout exceeded" in m]
+    assert len(overflow_lines) == 1
+    assert "lines=1" in overflow_lines[0]
+    assert "type=tool_step" in overflow_lines[0]
+    assert "tool=grep" in overflow_lines[0]

@@ -890,3 +890,38 @@ def test_full_review_injection_flow(tmp_path):
     assert "Bug found in auth.py:42" in prompt
     assert "null pointer" in prompt
     assert task_dict["review_file_path"] is None  # popped after first use
+
+
+def test_run_review_fails_closed_on_backend_error(tmp_path, mock_gh_post_comment):
+    """If the backend returns ok=False (e.g. stdout overflow), fail closed."""
+    task = make_task()
+    failed = RunResult(text="partial", session_id="sess-err", subtype="error", ok=False)
+
+    with _patch_worktree(tmp_path):
+        with patch("autoswe.harness.reviewer._run_git", return_value="stat"):
+            with FETCH_COMMENTS_PATCH:
+                with patch("autoswe.harness.runner.run", return_value=failed):
+                    from autoswe.harness.reviewer import run_review
+                    result = run_review(task, {}, {"GITHUB_TOKEN": "tok"})
+
+    assert result.done_content.startswith("FAILED:")
+    assert "subtype=error" in result.done_content
+    assert result.review_file_path is None
+    assert not list((tmp_path / "reviews").glob("*.md"))
+
+
+def test_run_review_fails_closed_on_empty_output(tmp_path, mock_gh_post_comment):
+    """An empty/whitespace-only review body must fail closed without writing a file."""
+    task = make_task()
+    empty = RunResult(text="   \n  ", session_id="sess-empty", subtype="success", ok=True)
+
+    with _patch_worktree(tmp_path):
+        with patch("autoswe.harness.reviewer._run_git", return_value="stat"):
+            with FETCH_COMMENTS_PATCH:
+                with patch("autoswe.harness.runner.run", return_value=empty):
+                    from autoswe.harness.reviewer import run_review
+                    result = run_review(task, {}, {"GITHUB_TOKEN": "tok"})
+
+    assert result.done_content == "FAILED: review produced empty output"
+    assert result.review_file_path is None
+    assert not list((tmp_path / "reviews").glob("*.md"))
