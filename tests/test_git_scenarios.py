@@ -470,6 +470,86 @@ class TestConflicts:
         assert result["conflict"] is False
         assert result["ahead"] > 0
 
+    @pytest.mark.parametrize(
+        ("plan_branch", "expected_base"),
+        [("autoswe/issue-1", "master"), ("docs", "docs")],
+    )
+    def test_run_sync_uses_requested_upstream_for_pinned_branch(
+        self, git_world: GitWorld, plan_branch: str, expected_base: str
+    ):
+        """Bare sync merges the configured base for a self-valued pin."""
+        world = git_world
+        world.init_remote(
+            default_branch="master", initial_files={"README.md": "# test"}
+        )
+        if plan_branch == "docs":
+            world.add_remote_branch("docs", from_branch="master")
+        world.make_main_clone()
+        cfg = world.cfg()
+        cfg["LINK_BRANCH_TO_ISSUE"] = False
+        fork_base = "docs" if plan_branch == "docs" else "master"
+        wt = create_worktree(
+            world.owner, world.repo, 1, fork_base, "fake-token", cfg, "github",
+            default_branch="master", pull_strategy="reset", push_new=True,
+        )
+        world.write(wt, "feature.txt", "feature")
+        world.commit_in(wt, "feature commit")
+        subprocess.run(
+            ["git", "-C", str(wt), "push", "-u", "origin", world.branch_name(1)],
+            check=True,
+        )
+
+        # Advance the refs after the work branch is cut so a self-merge cannot
+        # accidentally satisfy the ancestry assertion.
+        world.push_commit_to_remote(
+            "master", {"master.txt": "master update"}, "master update"
+        )
+        if expected_base != "master":
+            world.push_commit_to_remote(
+                expected_base, {"upstream.txt": "upstream update"}, "upstream update"
+            )
+
+        task = {
+            "id": "gh:test_testrepo_1",
+            "owner": world.owner,
+            "repo": world.repo,
+            "issue_number": 1,
+            "_token": "ghp_fake",
+            "base_branch": "master",
+            "plan_branch": plan_branch,
+        }
+        result = run_mod._run_sync(task, {"provider": "github"}, cfg, None)
+
+        assert result.done_content.startswith("DONE_SUMMARY")
+        assert f"origin/{expected_base}" in result.done_content
+        assert "Already up to date" not in result.done_content
+        ancestor = subprocess.run(
+            [
+                "git", "-C", str(world.remote_dir), "merge-base", "--is-ancestor",
+                expected_base, world.branch_name(1),
+            ],
+            capture_output=True,
+        )
+        assert ancestor.returncode == 0
+        local_ancestor = subprocess.run(
+            [
+                "git", "-C", str(wt), "merge-base", "--is-ancestor",
+                f"origin/{expected_base}", "HEAD",
+            ],
+            capture_output=True,
+        )
+        assert local_ancestor.returncode == 0
+        if expected_base == "docs":
+            # The configured master must not replace a genuine pinned base.
+            master_ancestor = subprocess.run(
+                [
+                    "git", "-C", str(world.remote_dir), "merge-base", "--is-ancestor",
+                    "master", world.branch_name(1),
+                ],
+                capture_output=True,
+            )
+            assert master_ancestor.returncode != 0
+
     def test_D2_sync_merge_conflict_unresolved(self, git_world: GitWorld):
         """D2: /sync merge conflict → synced=False, conflict=True."""
         world = git_world
