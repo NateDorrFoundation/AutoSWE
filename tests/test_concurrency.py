@@ -322,6 +322,22 @@ class TestRecoverOrphanedWorktrees:
         # Status unchanged
         assert queue["gh:o_r_1"]["autoswe_status"] == "fixing"
 
+    def test_pre_deferred_slug_is_not_recovered(self, recovery_setup):
+        """A slug deferred before recovery must leave its PID and queue untouched."""
+        cfg, repos_cfg, running_dir, _tmp_path = recovery_setup
+        slug = "gh:o_r_1"
+        pid_path = running_dir / "gh_o_r_1.pid"
+        pid_path.write_text("99999999")
+        queue = {slug: self._make_task("fixing")}
+
+        from autoswe.orch.loop import _recover_orphaned_worktrees
+        _recover_orphaned_worktrees(
+            cfg, queue, repos_cfg, skip_slugs={slug},
+        )
+
+        assert pid_path.exists()
+        assert queue[slug]["autoswe_status"] == "fixing"
+
     def test_dead_pid_cleared_clean_worktree(self, recovery_setup, monkeypatch):
         """Dead PID + clean worktree → PID cleared, status reset, no commit."""
         cfg, repos_cfg, running_dir, tmp_path = recovery_setup

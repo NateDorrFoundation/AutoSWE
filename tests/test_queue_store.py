@@ -604,6 +604,38 @@ class TestQueuePruneEdgeCases:
         assert saved["last_synced"] == "new"
         assert saved["bot_comment_ids"] == [1, 2]
 
+    def test_cycle_baseline_preserves_concurrent_creation(
+        self, isolated_autoswe_dir,
+    ):
+        slug = "gh:owner_repo_1"
+        baseline = load_queue()  # The slug was absent at cycle start.
+        patch = {slug: {
+            "id": slug,
+            "autoswe_status": "planned",
+            "title": "stale snapshot",
+            "last_synced": "old",
+            "bot_comment_ids": [1],
+        }}
+
+        # A concurrent writer creates the entry with its terminal state before
+        # the regular cycle's final save.
+        with LockedQueue() as lq:
+            lq.queue[slug] = {
+                "id": slug,
+                "autoswe_status": "fixed",
+                "title": "concurrent title",
+                "last_synced": "new",
+                "bot_comment_ids": [2],
+            }
+
+        save_queue(patch, baseline=baseline)
+        saved = load_queue()[slug]
+
+        assert saved["autoswe_status"] == "fixed"
+        assert saved["title"] == "concurrent title"
+        assert saved["last_synced"] == "new"
+        assert set(saved["bot_comment_ids"]) == {1, 2}
+
     def test_prune_keeps_pending_tasks(self, isolated_autoswe_dir, capsys):
         """Pending tasks should never be pruned."""
         from datetime import datetime, timedelta, timezone

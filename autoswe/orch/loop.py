@@ -747,7 +747,12 @@ def _post_pending_welcomes(
 # Main poll function
 # ---------------------------------------------------------------------------
 
-def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None:
+def _recover_orphaned_worktrees(
+    cfg: dict,
+    queue: dict,
+    repos_cfg: dict,
+    skip_slugs: set[str] | None = None,
+) -> None:
     """Recover worktrees left dirty by SIGKILL'd dispatch processes.
 
     Runs at poll-cycle startup (on the in-memory queue, before dispatch); its
@@ -760,6 +765,9 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
                      dispatch's reset-to-origin keeps the work.
         "discard"  — hard-reset the worktree (no commit).
         "log_only" — log but take no git action.
+
+    ``skip_slugs`` contains slugs observed with a live dispatch before recovery.
+    They are left untouched for the rest of this poll cycle.
     """
     if not RUNNING_DIR.exists():
         return
@@ -767,6 +775,8 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
     policy = str(cfg.get("WORKTREE_ORPHAN_POLICY", "commit")).lower()
 
     for slug, task in list(queue.items()):
+        if skip_slugs and slug in skip_slugs:
+            continue
         pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
         if not pid_path.exists():
             continue
@@ -938,15 +948,19 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
     # accumulated on `queue` and persisted once at the end via save_queue(),
     # which re-takes the lock to merge the patch over any concurrent changes.
     queue = load_queue()
+
+    # Once a slug is observed with a live dispatch, defer it for the entire
+    # cycle.  Capture this immediately after loading the queue and before orphan
+    # recovery: a targeted worker can finish and release its PID during recovery,
+    # but this cycle still holds a stale queue snapshot and must not reconcile
+    # that slug afterward.
+    deferred_slugs = {slug for slug in queue if _is_task_running(slug)}
     queue_baseline = deepcopy(queue)
 
     if run_actions and cfg.get("WORKTREE_DIR"):
-        _recover_orphaned_worktrees(cfg, queue, repos_cfg)
-
-    # Once a slug is observed with a live dispatch, defer it for the entire
-    # cycle.  In particular, do not reconsider it after that dispatch finishes
-    # and use this cycle's stale API/queue snapshot to reconcile it.
-    deferred_slugs = {slug for slug in queue if _is_task_running(slug)}
+        _recover_orphaned_worktrees(
+            cfg, queue, repos_cfg, skip_slugs=deferred_slugs,
+        )
 
     def defer_if_running(slug: str) -> bool:
         if slug in deferred_slugs:
@@ -1327,6 +1341,10 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 # label would strand the stale terminal label forever
                 # (issue #258 M-1: acceptance #2 requires no false terminal
                 # visible to a label-watching driver).
+                # Re-check immediately before the API write: a targeted
+                # dispatch may have started since the Phase 2 entry check.
+                if defer_if_running(slug):
+                    continue
                 try:
                     tracker.clear_status(task_entry["issue_number"])
                 except RuntimeError as e:

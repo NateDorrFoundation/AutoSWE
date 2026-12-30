@@ -166,6 +166,91 @@ def test_regular_poll_defers_active_slug_and_preserves_completion(
     assert load_queue()[SLUG]["autoswe_status"] == "fixed"
 
 
+def test_regular_poll_defers_completion_before_recovery_snapshot(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    tracker = _Tracker()
+    recovery_skip = []
+
+    def complete_during_recovery(cfg, queue, repos_cfg, skip_slugs=None):
+        # The targeted worker finishes while recovery is running.  The
+        # regular cycle must already have recorded that it was active.
+        recovery_skip.append(set(skip_slugs or ()))
+        with LockedQueue() as lq:
+            lq.queue[SLUG]["autoswe_status"] = "fixed"
+        pid_path.unlink()
+
+    monkeypatch.setattr(
+        loop_mod, "_recover_orphaned_worktrees", complete_during_recovery,
+    )
+    decisions, dispatches = _install_fakes(
+        monkeypatch, tracker, _api_state("fixing"),
+    )
+
+    loop_mod.poll(_cfg(tmp_path), mode="full", repo_filter="owner/repo")
+
+    assert recovery_skip == [{SLUG}]
+    assert decisions == []
+    assert dispatches == []
+    assert tracker.status_writes == []
+    assert tracker.clear_writes == []
+    assert load_queue()[SLUG]["autoswe_status"] == "fixed"
+
+
+def test_heal_rechecks_deferral_immediately_before_clear(
+    isolated_autoswe_dir, monkeypatch, tmp_path,
+):
+    pid_path = _seed_poll(isolated_autoswe_dir, monkeypatch)
+    pid_path.unlink()
+    with LockedQueue() as lq:
+        lq.queue[SLUG].update({
+            "autoswe_status": "fixed",
+            "attempt_count": 0,
+            "first_dispatched_at": None,
+            "last_dispatched_command": None,
+            "last_dispatched_command_id": None,
+            "last_consumed_reply_id": None,
+            "bot_comment_ids": [],
+            "welcome_comment_id": 12,
+            "fix_summary": None,
+            "pr_number": None,
+            "plan_file_path": None,
+            "gh_closed": False,
+        })
+
+    # Arm the race after Phase 1's decision.  Reading the completed status in
+    # Phase 2 then simulates a targeted worker starting just before the heal
+    # clear, after the loop-entry ownership check has already passed.
+    armed = []
+
+    class PidOnStatusRead(dict):
+        def get(self, key, default=None):
+            if key == "autoswe_status" and armed and not pid_path.exists():
+                pid_path.write_text(str(os.getpid()))
+            return super().get(key, default)
+
+    queue = load_queue()
+    queue[SLUG] = PidOnStatusRead(queue[SLUG])
+    monkeypatch.setattr(loop_mod, "load_queue", lambda: queue)
+    tracker = _Tracker()
+    _install_fakes(monkeypatch, tracker, _api_state("fixed"))
+    fake_decide = loop_mod.decide
+
+    def decide_and_arm(world):
+        action = fake_decide(world)
+        armed.append(True)
+        return action
+
+    monkeypatch.setattr(loop_mod, "decide", decide_and_arm)
+    loop_mod.poll(_cfg(tmp_path), mode="sync", repo_filter="owner/repo")
+
+    assert tracker.clear_writes == []
+    assert tracker.status_writes == []
+    assert queue[SLUG]["autoswe_status"] == "fixed"
+    assert load_queue()[SLUG]["autoswe_status"] == "fixed"
+
+
 def test_regular_poll_resumes_label_mirror_after_worker_completes(
     isolated_autoswe_dir, monkeypatch, tmp_path,
 ):

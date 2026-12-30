@@ -6,6 +6,7 @@ from autoswe.core.config import AUTOSWE_DIR, QUEUE_FILE
 from autoswe.core.logging_utils import get_debug_logger, log
 
 dbg = get_debug_logger()
+_MISSING = object()
 
 
 def _atomic_write(path, data) -> None:
@@ -84,6 +85,10 @@ def save_queue(
     concurrent writer's value.  ``protected_slugs`` are deferred slugs and are
     never written, even if their in-memory snapshots changed.
 
+    If a slug is absent from a supplied baseline but exists on disk now, its
+    creation is concurrent.  With no baseline fields to compare safely, the
+    fresh on-disk entry is preserved instead of overwritten wholesale.
+
     Without ``baseline`` the original whole-entry merge behavior is retained
     for callers outside the poll cycle.  In both modes, ``bot_comment_ids`` is
     append-only and is unioned with the latest value so concurrent comment
@@ -96,8 +101,12 @@ def save_queue(
                 continue
 
             on_disk = lq.queue.get(slug)
-            base = baseline.get(slug) if baseline is not None else None
-            if baseline is not None and base is not None and entry == base:
+            base = (
+                baseline.get(slug, _MISSING)
+                if baseline is not None
+                else _MISSING
+            )
+            if baseline is not None and base is not _MISSING and entry == base:
                 # Do not turn an unchanged stale snapshot into a write.  This
                 # is what prevents an old queue entry from overwriting a
                 # targeted worker's terminal transition.
@@ -108,16 +117,21 @@ def save_queue(
                 merged = dict(entry)
             elif on_disk is None:
                 merged = dict(entry)
+            elif base is _MISSING or base is None:
+                # The slug was absent at cycle start but was created by another
+                # writer meanwhile.  There is no safe field-level diff, so keep
+                # that writer's entry rather than clobbering it with our stale
+                # snapshot.  The append-only comment-ID union is still applied.
+                merged = dict(on_disk)
             else:
                 merged = dict(on_disk)
-                if base is not None:
-                    # Preserve explicit removals unless another writer changed
-                    # the same field after our baseline was taken.
-                    for key, old_value in base.items():
-                        if key not in entry and merged.get(key) == old_value:
-                            merged.pop(key, None)
+                # Preserve explicit removals unless another writer changed
+                # the same field after our baseline was taken.
+                for key, old_value in base.items():
+                    if key not in entry and merged.get(key) == old_value:
+                        merged.pop(key, None)
                 for key, value in entry.items():
-                    if base is None or key not in base or value != base[key]:
+                    if key not in base or value != base[key]:
                         merged[key] = value
 
             if on_disk is not None:

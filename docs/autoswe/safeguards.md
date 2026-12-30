@@ -53,7 +53,7 @@ A label is never a steering input (`labels.md`).
 
 PID creation is exclusive and never replaces a live PID. A dispatch that cannot acquire ownership returns without running and is not counted as processed. The dispatch entry is persisted before the PID is released, including the error transition, so a new poller cannot observe a stale pre-dispatch snapshot after the lock disappears. If persistence fails, the PID is left for orphan recovery rather than unsafe release.
 
-A regular poller treats a live per-slug PID as a cycle-wide deferral: it skips that slug's decision, dispatch, queue reconciliation, backfill, closed/reopened/heal logic, welcome write, and label mirror. The deferral remains for that cycle even if the worker finishes; normal transitions resume on a later cycle with fresh state. Other slugs are not blocked by this per-slug deferral, while the existing repository lock still prevents concurrent dispatch in the same repository.
+A regular poller treats a live per-slug PID as a cycle-wide deferral: it skips that slug's decision, dispatch, queue reconciliation, backfill, closed/reopened/heal logic, welcome write, and label mirror. The deferral remains for that cycle even if the worker finishes; normal transitions resume on a later cycle with fresh state. Other slugs are not blocked by this per-slug deferral, while the existing repository lock still prevents concurrent dispatch in the same repository. The initial deferral snapshot is taken before orphan recovery, which skips deferred slugs; heal-path label clears also recheck ownership immediately before writing.
 
 ## `MAX_ATTEMPTS` Per Issue
 
