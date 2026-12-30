@@ -30,11 +30,11 @@ from autoswe.core.queue_store import load_queue, save_queue
 from autoswe.core.slug import make_slug, slug_to_filename
 from autoswe.orch.decide import decide
 from autoswe.orch.emit import emit
-from autoswe.orch.run import DispatchResult, run
+from autoswe.orch.run import PURE_ACTION_KINDS, DispatchResult, run
 from autoswe.orch.types import ApiState, TaskState, World
 from autoswe.providers.adapter import apply_effect, read_api, read_ci
 from autoswe.providers.factory import build_repo_cfg, get_tracker, get_vcs
-from autoswe.tracking.comments import record_bot_comment_id
+from autoswe.tracking.comments import _is_autoswe_bot_comment, record_bot_comment_id
 from autoswe.tracking.labels import (
     COMPLETED_STATUSES,
     RUNNING_STATUSES,
@@ -439,30 +439,32 @@ def _dispatch_task(
             task_entry["first_dispatched_at"] = now_iso
 
         # --- Progress comment ---
+        is_pure = action.kind in PURE_ACTION_KINDS
         minimal = bool(cfg.get("MINIMAL_POSTING"))
         progress = ProgressComment(tracker, repo_cfg, issue_num, minimal=minimal)
 
-        # On a /retry after a crashed run, re-use the sticky comment from the
-        # failed attempt rather than posting a fresh one. progress_comment_id
-        # survives in the queue only when the prior dispatch raised (a clean
-        # finalize clears it), so its presence together with an "error" status
-        # is the retry signal. See docs/autoswe/handlers.md.
-        prior_comment_id = task_entry.get("progress_comment_id")
-        if world.task.status == "error" and prior_comment_id:
-            progress.adopt(prior_comment_id, f"Retrying `{action.kind}`&hellip;")
-        elif action.user_reply_text is not None:
-            progress.create(f"Resuming `{action.kind}` session&hellip;")
-        else:
-            progress.create(f"Dispatching `{action.kind}`&hellip;")
+        if not is_pure:
+            # On a /retry after a crashed run, re-use the sticky comment from the
+            # failed attempt rather than posting a fresh one. progress_comment_id
+            # survives in the queue only when the prior dispatch raised (a clean
+            # finalize clears it), so its presence together with an "error" status
+            # is the retry signal. See docs/autoswe/handlers.md.
+            prior_comment_id = task_entry.get("progress_comment_id")
+            if world.task.status == "error" and prior_comment_id:
+                progress.adopt(prior_comment_id, f"Retrying `{action.kind}`&hellip;")
+            elif action.user_reply_text is not None:
+                progress.create(f"Resuming `{action.kind}` session&hellip;")
+            else:
+                progress.create(f"Dispatching `{action.kind}`&hellip;")
 
-        if progress.comment_id:
-            task_entry["_comment_id"] = progress.comment_id
-            task_entry["progress_comment_id"] = progress.comment_id
-            task_entry["_minimal_posting"] = minimal
-            # Record the progress comment ID immediately (issue #236): a
-            # dispatch can crash before the emit-time bookkeeping, and an
-            # untracked progress comment must never read back as a user reply.
-            record_bot_comment_id(task_entry, progress.comment_id)
+            if progress.comment_id:
+                task_entry["_comment_id"] = progress.comment_id
+                task_entry["progress_comment_id"] = progress.comment_id
+                task_entry["_minimal_posting"] = minimal
+                # Record the progress comment ID immediately (issue #236): a
+                # dispatch can crash before the emit-time bookkeeping, and an
+                # untracked progress comment must never read back as a user reply.
+                record_bot_comment_id(task_entry, progress.comment_id)
 
         # Persist in-flight dispatch state before the potentially long run()
         # so autoswe_status, first_dispatched_at, progress_comment_id, and
@@ -492,7 +494,7 @@ def _dispatch_task(
         # post_comment effects from emit() are used to finalize the sticky
         # progress comment in-place (not posted as a separate comment).
         for effect in effects:
-            if effect.kind == "post_comment":
+            if effect.kind == "post_comment" and progress.comment_id is not None:
                 progress.finalize(effect.body or "")
                 log("[DISPATCH] Finalized sticky progress comment")
             else:
@@ -706,6 +708,8 @@ def _post_pending_welcomes(
 
             slash_result = None
             for comment in sorted(comments, key=lambda c: c.created_at, reverse=True):
+                if _is_autoswe_bot_comment(comment):
+                    continue
                 slash_result = parse_slash_command(comment.body, bot_name=bot_name)
                 if slash_result:
                     break

@@ -198,3 +198,88 @@ class TestFindSlashCommandRawAuthor:
         assert author is None
         assert raw_author == ""
         assert source_id == 0
+
+    def test_ignores_is_bot_comment_and_preserves_earlier_user_command(self):
+        """A newer is_bot=True comment with a slash command is skipped."""
+        comments = (
+            NormalizedComment(
+                body="/plan",
+                created_at="2026-01-01T00:00:00Z",
+                author_login="alice",
+                raw_author_login="alice",
+                id=10,
+                is_bot=False,
+            ),
+            NormalizedComment(
+                body="/fix",
+                created_at="2026-01-02T00:00:00Z",
+                author_login="BOT",
+                raw_author_login="autoswe-bot",
+                id=11,
+                is_bot=True,
+            ),
+        )
+        result, author, raw_author, source_id = _find_slash_command(
+            comments, "", "autoswe", creator_login="alice"
+        )
+        assert result[0] == "/plan"
+        assert author == "alice"
+        assert raw_author == "alice"
+        assert source_id == 10
+
+    def test_ignores_bot_marker_comment_with_slash_command(self):
+        """A newer comment containing BOT_MARKER is skipped even if is_bot=False."""
+        from autoswe.tracking.comments import BOT_MARKER
+
+        comments = (
+            NormalizedComment(
+                body="/plan",
+                created_at="2026-01-01T00:00:00Z",
+                author_login="alice",
+                raw_author_login="alice",
+                id=10,
+                is_bot=False,
+            ),
+            NormalizedComment(
+                body=f"/fix\n{BOT_MARKER}",
+                created_at="2026-01-02T00:00:00Z",
+                author_login="alice",
+                raw_author_login="alice",
+                id=12,
+                is_bot=False,
+            ),
+        )
+        result, author, raw_author, source_id = _find_slash_command(
+            comments, "", "autoswe", creator_login="alice"
+        )
+        assert result[0] == "/plan"
+        assert author == "alice"
+        assert source_id == 10
+
+    def test_ignores_bot_comment_when_no_user_command(self):
+        """Bot comment alone does not self-dispatch."""
+        from autoswe.tracking.comments import BOT_MARKER
+
+        comments = (
+            NormalizedComment(
+                body="/fix",
+                created_at="2026-01-01T00:00:00Z",
+                author_login="BOT",
+                id=1,
+                is_bot=True,
+            ),
+            NormalizedComment(
+                body=f"/abort\n{BOT_MARKER}",
+                created_at="2026-01-02T00:00:00Z",
+                author_login="alice",
+                id=2,
+                is_bot=False,
+            ),
+        )
+        result, author, raw_author, source_id = _find_slash_command(
+            comments, "", "autoswe", creator_login="alice"
+        )
+        assert result is None
+        assert author is None
+        assert raw_author == ""
+        assert source_id == 0

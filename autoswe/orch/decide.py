@@ -56,6 +56,8 @@ def _find_slash_command(
     normalization, used for allowlist matching.
     """
     for comment in sorted(comments, key=lambda c: c.created_at, reverse=True):
+        if _is_autoswe_bot_comment(comment):
+            continue
         result = parse_slash_command(comment.body, bot_name=bot_name)
         if result:
             slash_cmd, _, _ = result

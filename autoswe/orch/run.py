@@ -88,6 +88,21 @@ def _build_task_dict(world: World, action: Action) -> dict:
 # Action -> handler router
 # ---------------------------------------------------------------------------
 
+PURE_ACTION_KINDS = frozenset({
+    "noop",
+    "skip",
+    "abort",
+    "post_welcome",
+    "advance_watermark",
+    "mark_failed_limit",
+    "refused",
+    "ci_failed",
+    "ci_recovered",
+    "ci_error_warn",
+    "retry_deferred_pr",
+})
+
+
 def run(
     action: Action,
     world: World,
@@ -107,12 +122,7 @@ def run(
     kind = action.kind
 
     # Pure actions — no Claude run
-    if kind in (
-        "noop", "skip", "abort", "post_welcome",
-        "advance_watermark", "mark_failed_limit", "refused",
-        "ci_failed", "ci_recovered", "ci_error_warn",
-        "retry_deferred_pr",
-    ):
+    if kind in PURE_ACTION_KINDS:
         return None
 
     task = _build_task_dict(world, action)
