@@ -307,7 +307,7 @@ def test_sync_returns_done_summary_format(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -353,7 +353,7 @@ def test_sync_uses_plan_branch_as_sync_target(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -396,7 +396,7 @@ def test_sync_falls_back_to_base_branch_without_plan_branch(tmp_path, monkeypatc
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -442,7 +442,7 @@ def test_run_sync_ignores_work_branch_plan_branch(tmp_path, monkeypatch):
     sync_args = []
     monkeypatch.setattr(
         worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         },
@@ -484,7 +484,7 @@ def test_run_sync_conflict_passes_resolved_base_to_resolver(tmp_path, monkeypatc
     sync_args = []
     monkeypatch.setattr(
         worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -531,7 +531,7 @@ def test_run_fix_pre_dispatch_sync_uses_plan_branch(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "def5678", "changed": True,
         })
@@ -660,7 +660,7 @@ def test_run_sync_conflict_invokes_resolver(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -713,7 +713,7 @@ def test_run_sync_conflict_resolver_failed_returns_failed(tmp_path, monkeypatch)
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -759,7 +759,7 @@ def test_run_sync_rebase_conflict_skips_resolver(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"], "rebase": True,
             "error": "rebase conflict",
@@ -818,7 +818,7 @@ def test_run_fix_pre_dispatch_sync_on_conflict_proceeds_to_fix(tmp_path, monkeyp
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -871,7 +871,7 @@ def test_run_fix_pre_dispatch_sync_clean_proceeds_to_fix(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "def5678", "changed": True,
         })

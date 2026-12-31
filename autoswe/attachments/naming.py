@@ -108,9 +108,18 @@ def sniff_content(data: bytes) -> tuple[str, str]:
     return "bin", "application/octet-stream"
 
 
+_WELL_KNOWN_MIME_TYPES: dict[str, str] = {
+    # Windows registry can override .csv to application/vnd.ms-excel when Excel is installed.
+    "csv": "text/csv",
+}
+
+
 def guess_content_type(ext: str) -> str:
     """Best-effort content type for a sniffed/guessed extension."""
-    return mimetypes.guess_type(f"file.{ext}")[0] or "application/octet-stream"
+    key = ext.lower().lstrip(".")
+    if key in _WELL_KNOWN_MIME_TYPES:
+        return _WELL_KNOWN_MIME_TYPES[key]
+    return mimetypes.guess_type(f"file.{key}")[0] or "application/octet-stream"
 
 
 def pick_filename(

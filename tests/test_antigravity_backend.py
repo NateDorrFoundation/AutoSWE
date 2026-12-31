@@ -858,8 +858,9 @@ def test_kill_tree_posix_uses_killpg(monkeypatch):
     # POSIX: the whole process group gets SIGKILL (T8-confirmed no orphans).
     calls: list = []
     monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", lambda pid: 4242)
-    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+    monkeypatch.setattr(agy_mod.os, "getpgid", lambda pid: 4242, raising=False)
+    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False)
+    monkeypatch.setattr(agy_mod.signal, "SIGKILL", 9, raising=False)
     _kill_tree(_MockProcess())
     assert calls == [(4242, agy_mod.signal.SIGKILL)]
 
@@ -879,7 +880,9 @@ def test_kill_tree_falls_back_when_group_gone(monkeypatch):
     def boom(pid):
         raise ProcessLookupError
     monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", boom)
+    monkeypatch.setattr(agy_mod.os, "getpgid", boom, raising=False)
+    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: None, raising=False)
+    monkeypatch.setattr(agy_mod.signal, "SIGKILL", 9, raising=False)
     proc = _MockProcess()
     _kill_tree(proc)  # must not raise
     assert proc.killed
@@ -923,6 +926,7 @@ def test_missing_model_raises_value_error():
 # ---------- Phase 4 §4.3: mode → permissions table ----------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX absolute path semantics without drive letter")
 def test_rule_prefix_absolute_trailing_slash_and_normalized():
     # P2's hard lesson encoded: absolute, forward-slash, trailing slash —
     # globs and slash-less prefixes silently do NOT match.
@@ -1032,7 +1036,8 @@ def test_disallowed_override_mapped_to_rule_or_logged_and_ignored():
     with patch.object(agy_mod, "log") as mock_log:
         agy_mod._apply_tool_overrides(spec, deny, allow)
     assert "command(*)" in deny
-    assert "write_file(/tmp/repo/)" in deny  # P2: a bare rule matches nothing
+    expected_prefix = agy_mod._rule_prefix(spec.cwd)
+    assert f"write_file({expected_prefix})" in deny  # P2: a bare rule matches nothing
     assert "mcp(github/create_pr)" in deny
     assert "TotallyMadeUpTool" not in deny and "TotallyMadeUpTool" not in allow
     assert any("no agy rule equivalent" in str(c.args[0]) for c in mock_log.call_args_list)
@@ -1106,11 +1111,12 @@ def test_staged_settings_content_pins_worktree_prefix():
         data = json.loads(Path(args[1]).read_text(encoding="utf-8"))
     finally:
         cleanup()
+    expected_prefix = agy_mod._rule_prefix("/home/me/wt/issue-1")
     deny = data["permissions"]["deny"]
-    assert "write_file(/home/me/wt/issue-1/)" in deny
+    assert f"write_file({expected_prefix})" in deny
     assert "command(*)" in deny
-    assert "/home/me/wt/issue-1/.git/" in " ".join(deny)
-    assert "read_file(/home/me/wt/issue-1/)" in data["permissions"]["allow"]
+    assert f"{expected_prefix}.git/" in " ".join(deny)
+    assert f"read_file({expected_prefix})" in data["permissions"]["allow"]
 
 
 def test_base_settings_merge_preserves_unrelated_keys_and_order(tmp_path):

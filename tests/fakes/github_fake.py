@@ -403,7 +403,8 @@ class GitHubFake:
             return template
 
         # ---- GET /repos/{o}/{r}/commits/{sha}/check-runs ----
-        if method == "GET" and "/commits/" in path and path.endswith("/check-runs"):
+        path_only = path.split("?", 1)[0]
+        if method == "GET" and "/commits/" in path_only and path_only.endswith("/check-runs"):
             if self._ci_state == "error":
                 raise RuntimeError(
                     f"GitHub API {path} -> HTTP 503: service unavailable"

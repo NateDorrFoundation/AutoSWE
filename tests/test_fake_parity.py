@@ -513,7 +513,7 @@ class TestProviderParity:
         gh_mod, gh_original = gh.patch()
         try:
             vcs = GitHubVCS({"owner": "o", "repo": "r", "token": "tok"})
-            ci = vcs.get_ci_status({}, "autoswe/issue-1")
+            ci = vcs.get_ci_status("autoswe/issue-1")
         finally:
             gh.unpatch(gh_mod, gh_original)
         assert ci.state == "failure"
@@ -524,7 +524,7 @@ class TestProviderParity:
         az_mod, az_original = az.patch()
         try:
             vcs = AzureVCS({"org": "o", "project": "p", "repo": "r", "pat": "tok"})
-            ci = vcs.get_ci_status({}, "autoswe/issue-1")
+            ci = vcs.get_ci_status("autoswe/issue-1")
         finally:
             az.unpatch(az_mod, az_original)
         assert ci.state == "pending"

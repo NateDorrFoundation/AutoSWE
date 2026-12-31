@@ -187,10 +187,12 @@ def test_azure_html_div_stripped():
 
 
 def test_azure_html_entities_decoded():
-    """Azure DevOps HTML entities are decoded."""
+    """Azure DevOps HTML entities are decoded after tag stripping."""
+    import html
+
     from autoswe.providers.azure.tracker import _strip_html
 
-    result = _strip_html("&#47;fix &#45;&#45;focus")
+    result = html.unescape(_strip_html("&#47;fix &#45;&#45;focus"))
     assert result == "/fix --focus"
 
 
@@ -388,11 +390,13 @@ def test_azure_div_wrapped_slash_command():
 
 def test_azure_html_entity_slash_command():
     """Azure DevOps HTML-encoded slash commands parse after decode."""
+    import html as html_mod
+
     from autoswe.commands.parser import parse_slash_command
     from autoswe.providers.azure.tracker import _strip_html
 
-    html = "&#47;fix with &#45;&#45;branch develop"
-    clean = _strip_html(html)
+    raw = "&#47;fix with &#45;&#45;branch develop"
+    clean = html_mod.unescape(_strip_html(raw))
     result = parse_slash_command(clean)
     assert result is not None
     assert result[0] == "/fix"

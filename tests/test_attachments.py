@@ -1484,7 +1484,7 @@ class TestIngestAzure:
 
         csv = b"id,name\n1,foo\n"
         monkeypatch.setattr(az.downloads, "download_bytes", lambda url, **k: csv)
-        refs = [{"url": "https://x/aaa", "name": "data.csv", "resource_size": 14}]
+        refs = [{"url": "https://dev.azure.com/org/proj/_apis/wit/attachments/aaa", "name": "data.csv", "resource_size": 14}]
         set_ = ingest.ingest_task_attachments(
             _StubTracker(refs=refs), 1, "", [],
             {"ATTACHMENTS_ENABLED": True},
@@ -1524,7 +1524,7 @@ class TestIngestAzure:
         # (text/plain) is reported rather than an empty content type.
         monkeypatch.setattr(az.downloads, "download_bytes", lambda url, **k: b"readme")
         set_ = ingest.ingest_task_attachments(
-            _StubTracker(refs=[{"url": "https://x/bbb", "name": "README",
+            _StubTracker(refs=[{"url": "https://dev.azure.com/org/proj/_apis/wit/attachments/bbb", "name": "README",
                                 "resource_size": 6}]), 1, "", [],
             {"ATTACHMENTS_ENABLED": True},
             {"provider": "azure", "pat": "p"},
