@@ -619,6 +619,55 @@ def test_profile_sourced_api_key_still_masked():
     assert secret not in result.text
 
 
+def test_autoswe_token_masked_in_config_error_text_and_logs():
+    # AUTOSWE_TOKEN routed from autoswe_comment MCP server env must still be
+    # delivered to the CLI subprocess env, but redacted from both
+    # RunResult.text (config_error path) and logged stderr.
+    secret = "custom-nonpattern-autoswe-token-12345"
+    stderr = (
+        f"Error: authentication required (AUTOSWE_TOKEN={secret})\n".encode()
+    )
+    proc = _MockProcess(stdout=b"", stderr=stderr, returncode=1)
+    spec = _spec(mcp_servers={
+        "autoswe_comment": {
+            "command": "python",
+            "args": ["-m", "x"],
+            "env": {
+                "AUTOSWE_COMMENT_ID": "999",
+                "AUTOSWE_PROVIDER": "github",
+                "AUTOSWE_TOKEN": secret,
+            },
+        }
+    })
+    with patch.object(agy_mod, "log") as mock_log:
+        result, captured = _full_run(spec, proc)
+    assert captured["env"]["AUTOSWE_TOKEN"] == secret
+    assert result.subtype == "config_error"
+    assert secret not in result.text
+    assert "***" in result.text
+    logged = "".join(str(c.args[0]) for c in mock_log.call_args_list if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_mask_sensitive_pattern_masked_in_config_error_text_and_logs():
+    # Patterns caught by mask_sensitive (e.g. ghp_...) must be redacted from
+    # both RunResult.text (config_error path) and logged stderr.
+    token = "ghp_1234567890abcdefghijklmnop"
+    stderr = (
+        f"Error: authentication required (remote token {token})\n".encode()
+    )
+    proc = _MockProcess(stdout=b"", stderr=stderr, returncode=1)
+    with patch.object(agy_mod, "log") as mock_log:
+        result, _ = _full_run(_spec(), proc)
+    assert result.subtype == "config_error"
+    assert token not in result.text
+    assert "***REDACTED***" in result.text
+    logged = "".join(str(c.args[0]) for c in mock_log.call_args_list if c.args)
+    assert token not in logged
+    assert "***REDACTED***" in logged
+
+
 def test_init_cwd_mismatch_warns():
     # Plan §1.3: subprocess cwd is the only workspace lever; warn loudly when
     # the CLI's init.cwd disagrees with spec.cwd.

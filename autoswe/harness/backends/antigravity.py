@@ -96,7 +96,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.mcp_config import (
@@ -2202,19 +2202,29 @@ class AntigravityBackend:
                     "— killed process tree (the CLI's own --print-timeout did not fire)"
                 )
 
-            # Redact the RESOLVED GEMINI_API_KEY — whichever source won the
-            # precedence merge above (os.environ / named field / profile env /
-            # env_overrides), not just the profile field — from the stderr tail
-            # once, here.  The tail feeds BOTH the failure log below AND the
-            # stderr_tail _finalize turns into RunResult.text on the config_error
-            # path, which is posted to a public GitHub FAILED comment;
-            # mask_sensitive() has no Gemini-style pattern, so nothing downstream
-            # would catch it.
-            resolved_api_key = str(env.get("GEMINI_API_KEY") or "")
-            if resolved_api_key:
-                stderr_tail = stderr_tail.replace(
-                    resolved_api_key.encode("utf-8", "replace"), b"***"
+            # Redact the RESOLVED GEMINI_API_KEY and AUTOSWE_TOKEN — whichever
+            # source won the precedence merge above (os.environ / named field /
+            # profile env / env_overrides), not just the profile field — from
+            # the stderr tail once, here.  The tail feeds BOTH the failure log
+            # below AND the stderr_tail _finalize turns into RunResult.text on
+            # the config_error path, which is posted to a public GitHub FAILED
+            # comment; mask_sensitive() has no Gemini-style pattern, so literal
+            # replacements run first and mask_sensitive() follows as defense in
+            # depth.
+            for secret in (
+                str(env.get("GEMINI_API_KEY") or ""),
+                str(env.get("AUTOSWE_TOKEN") or ""),
+            ):
+                if secret:
+                    stderr_tail = stderr_tail.replace(
+                        secret.encode("utf-8", "replace"), b"***"
+                    )
+            if stderr_tail:
+                masked = mask_sensitive(
+                    stderr_tail.decode("utf-8", errors="replace")
                 )
+                if masked is not None:
+                    stderr_tail = masked.encode("utf-8")
 
             # Reap the process so `returncode` is set.  On the timeout path the
             # tree-kill just finished it; on the happy path wait() already

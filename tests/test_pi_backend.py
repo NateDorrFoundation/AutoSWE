@@ -2091,6 +2091,87 @@ def test_pi_mcp_comment_env_routed_into_subprocess_env():
     assert env["AUTOSWE_SUPPRESS_POSTING"] == "1"
 
 
+def test_pi_stderr_redacts_autoswe_token():
+    """AUTOSWE_TOKEN from autoswe_comment env is redacted from logged stderr
+    on non-zero exit while still delivered in the subprocess env."""
+    secret = "custom-nonpattern-autoswe-token-12345"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"fatal: failed with token {secret}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _mcp_spec(comment_env={
+            "AUTOSWE_COMMENT_ID": "999",
+            "AUTOSWE_PROVIDER": "github",
+            "AUTOSWE_TOKEN": secret,
+        })
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"], mock_log.call_args_list
+
+    env, log_calls = asyncio.run(_run())
+    assert env["AUTOSWE_TOKEN"] == secret
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_pi_stderr_redacts_env_sourced_api_key():
+    """An env-sourced provider API key (via env_overrides) is redacted from
+    logged stderr on non-zero exit."""
+    secret = "env-override-provider-key-987654321"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"error: unauthorized key {secret}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(
+            state={"_harness_cfg": {"backend": "pi", "model": MODEL}},
+            env_overrides={"ANTHROPIC_API_KEY": secret},
+        )
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"], mock_log.call_args_list
+
+    env, log_calls = asyncio.run(_run())
+    assert env["ANTHROPIC_API_KEY"] == secret
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_pi_stderr_redacts_mask_sensitive_patterns():
+    """Patterns caught by mask_sensitive (e.g. ghp_...) are redacted from
+    logged stderr on non-zero exit as defense-in-depth."""
+    token = "ghp_1234567890abcdefghijklmnop"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"remote rejected credential {token}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": {"backend": "pi", "model": MODEL}})
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_log.call_args_list
+
+    log_calls = asyncio.run(_run())
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert token not in logged
+    assert "***REDACTED***" in logged
+
+
 def test_pi_mcp_no_comment_server_no_env_route(monkeypatch):
     """Without autoswe_comment in mcp_servers, no comment env is routed."""
     monkeypatch.delenv("AUTOSWE_COMMENT_ID", raising=False)

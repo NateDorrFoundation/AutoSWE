@@ -57,7 +57,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
@@ -1401,12 +1401,19 @@ class PiBackend:
             # MCP/adapter failure, session-store error) is diagnosable instead
             # of the opaque `stream did not reach agent_end`. The JSON stream
             # on stdout carries no diagnostic; the real error is here. Redact
-            # the api key before logging.
+            # the api key, AUTOSWE_TOKEN, and credential patterns before
+            # logging.
             stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             if stderr_text:
-                api_key = str(harness_cfg.get("api_key") or "")
-                if api_key:
-                    stderr_text = stderr_text.replace(api_key, "***")
+                secrets = [str(harness_cfg.get("api_key") or "")]
+                api_key_env_var = _resolve_api_key_env_var(harness_cfg, model)
+                if api_key_env_var and api_key_env_var in env:
+                    secrets.append(str(env.get(api_key_env_var) or ""))
+                secrets.append(str(env.get("AUTOSWE_TOKEN") or ""))
+                for secret in secrets:
+                    if secret:
+                        stderr_text = stderr_text.replace(secret, "***")
+                stderr_text = mask_sensitive(stderr_text) or ""
                 log(f"[PI] stderr (exit={returncode}): {stderr_text[:2000]}")
 
         # Determine subtype from exit code and in-stream errors.
