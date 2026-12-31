@@ -58,12 +58,22 @@ _REDACTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     # Anthropic API key
     re.compile(r"sk-ant-[A-Za-z0-9\-]{20,}"),
+    # OpenAI / Codex API keys (sk-... and sk-proj-...)
+    re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}"),
+    # x-api-key header / key-value (HTTP header, JSON/dict quoted, or key=value)
+    re.compile(
+        r"((?:['\"])?\bx-api-key\b(?:['\"])?\s*[:=]\s*(?:['\"])?)[^\s'\",;}\]&]+",
+        re.IGNORECASE,
+    ),
     # Generic "Token <value>" / "Bearer <value>" with long secrets (catches Azure PATs)
     re.compile(r"(?:[Bb]earer|[Tt]oken)\s+[A-Za-z0-9_\-\.]{20,}"),
     # Basic auth header (Azure DevOps base64-encoded credentials)
     re.compile(r"Basic\s+[A-Za-z0-9+/=]{20,}"),
     # URL credential parameters: ?pat=xxx, &token=xxx, ?password=xxx, etc.
-    re.compile(r"([?&](?:pat|token|password|access_token|api_key)=)[^&\s]+", re.IGNORECASE),
+    re.compile(
+        r"([?&](?:pat|token|password|access_token|api_key|auth_token|secret|client_secret|sig)=)[^&\s]+",
+        re.IGNORECASE,
+    ),
     # URL-embedded credentials: scheme://user:secret@host and scheme://user@host.
     # Requires the "@" terminator so ordinary URLs (no credentials) are untouched.
     # Userinfo excludes "*" so already-masked text does not re-match (idempotent).
@@ -75,6 +85,8 @@ _REDACTION_REPLACEMENTS: list[str | Callable] = [
     MASK,  # GitHub tokens (ghp_, gho_, etc.)
     MASK,  # GitHub fine-grained PAT
     MASK,  # Anthropic API key
+    MASK,  # OpenAI / Codex API keys (sk-, sk-proj-)
+    _replace_url_cred,  # x-api-key header/key-value (preserves prefix/delimiter)
     MASK,  # Bearer/Token prefix
     MASK,  # Basic auth header
     _replace_url_cred,  # URL credentials (preserves param name)
