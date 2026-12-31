@@ -338,7 +338,7 @@ def test_run_plan_passes_read_only(tmp_path, mock_gh_post_comment):
 
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch("autoswe.harness.planner.make_can_use_tool") as mock_make:
                     mock_make.return_value = None  # callback not invoked by mock runner
                     with patch("autoswe.harness.runner.run", side_effect=fake_run):
@@ -721,7 +721,7 @@ def test_plan_phase_does_not_allow_agent_tool_run_plan(tmp_path, mock_gh_post_co
 
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch("autoswe.harness.runner.run", side_effect=fake_run):
                     from autoswe.harness.planner import run_plan
                     run_plan(task, {}, {"GITHUB_TOKEN": "tok"})
@@ -779,7 +779,7 @@ def test_plan_phase_allows_progress_tools(tmp_path, mock_gh_post_comment):
 
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch("autoswe.harness.runner.run", side_effect=fake_run):
                     from autoswe.harness.planner import run_plan
                     run_plan(task, {}, {"GITHUB_TOKEN": "tok"})
@@ -826,7 +826,7 @@ def test_plan_loudly_degrades_when_backend_lacks_read_only_enforcement(
 
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch(
                     "autoswe.harness.planner.resolve_harness",
                     return_value=codex_harness,
@@ -869,7 +869,7 @@ def test_plan_does_not_warn_when_backend_enforces_read_only(
     log_mock = MagicMock()
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch("autoswe.harness.planner.log", log_mock):
                     with patch("autoswe.harness.runner.run", side_effect=fake_run):
                         from autoswe.harness.planner import run_plan
@@ -907,7 +907,7 @@ def test_plan_does_not_degrade_on_antigravity_now_that_mode_is_advertised(
     log_mock = MagicMock()
     with patch("autoswe.harness.planner.create_worktree", return_value=tmp_path):
         with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                 with patch(
                     "autoswe.harness.planner.resolve_harness",
                     return_value=agy_harness,

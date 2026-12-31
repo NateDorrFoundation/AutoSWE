@@ -633,7 +633,7 @@ def test_sync_conflict_resolution_persists_session_id():
                 "autoswe.harness.coder.get_merge_conflict_files", return_value=[]
             ))
             stack.enter_context(unittest.mock.patch(
-                "autoswe.tracking.api._fetch_comments", return_value=[]
+                "autoswe.providers.github.api._fetch_comments", return_value=[]
             ))
 
             from autoswe.harness.runner import RunResult

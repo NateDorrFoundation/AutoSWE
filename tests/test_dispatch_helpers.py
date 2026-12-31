@@ -2234,7 +2234,7 @@ def test_f22_dispatch_error_comment_redacts_pat(monkeypatch):
 
     # Patch gh_post so we capture what would actually be posted to GitHub.
     posted: list[dict] = []
-    import autoswe.tracking.api as gh_api
+    import autoswe.providers.github.api as gh_api
 
     def fake_gh_post(path: str, token: str, body: dict, **kw):
         posted.append(body)
@@ -2268,7 +2268,7 @@ def test_f22_failed_sync_comment_redacts_pat(monkeypatch):
     assert pat in body
 
     posted: list[dict] = []
-    import autoswe.tracking.api as gh_api
+    import autoswe.providers.github.api as gh_api
 
     def fake_gh_post(path: str, token: str, body: dict, **kw):
         posted.append(body)

@@ -40,7 +40,7 @@ def _patch_worktree(tmp_path, fs_file=None):
             yield tmp_path
 
 
-FETCH_COMMENTS_PATCH = patch("autoswe.tracking.api._fetch_comments", return_value=[])
+FETCH_COMMENTS_PATCH = patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 # ---------------------------------------------------------------------------

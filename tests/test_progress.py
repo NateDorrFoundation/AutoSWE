@@ -15,7 +15,7 @@ def test_progress_create_posts_comment(github_fake):
     })
 
     # Patch the fake into the API module
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original = api_mod._gh_request
     api_mod._gh_request = github_fake.handle_request
 
@@ -401,7 +401,7 @@ def test_github_tracker_update_comment():
         patched.append({"path": path, "body": body})
         return {}
 
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original_patch = api_mod.gh_patch
     api_mod.gh_patch = fake_patch
 
@@ -521,7 +521,7 @@ def test_github_tracker_post_comment_returns_id():
         posted.append({"path": path, "body": body})
         return {"id": 42, "body": body.get("body", "")}
 
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original_post = api_mod.gh_post
     api_mod.gh_post = fake_post
 

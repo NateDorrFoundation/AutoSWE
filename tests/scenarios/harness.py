@@ -119,7 +119,7 @@ class _PatchManager:
 
     def patch_gh_post_comment(self, fake: GitHubFake | AzureFake) -> None:
         """Route gh_post_comment through the fake."""
-        import autoswe.tracking.api as api_mod
+        import autoswe.providers.github.api as api_mod
 
         gh_post_orig = api_mod.gh_post_comment
 

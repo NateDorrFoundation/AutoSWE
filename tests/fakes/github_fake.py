@@ -501,13 +501,13 @@ class GitHubFake:
         previous test leaked a mock (test-isolation resilience).
         """
         if cls._real_gh_request is None:
-            import autoswe.tracking.api as api_mod
+            import autoswe.providers.github.api as api_mod
             cls._real_gh_request = api_mod._gh_request
         return cls._real_gh_request
 
     def patch(self):
-        """Patch into autoswe.tracking.api.  Returns (module, original)."""
-        import autoswe.tracking.api as api_mod
+        """Patch into autoswe.providers.github.api.  Returns (module, original)."""
+        import autoswe.providers.github.api as api_mod
 
         # Cache original BEFORE replacing module attribute
         self.__class__._get_real_request()

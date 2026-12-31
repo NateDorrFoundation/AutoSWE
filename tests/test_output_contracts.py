@@ -425,7 +425,7 @@ class TestPRContent:
 
         # Patch _gh_request so both gh_post (PR create) and comment post route through fake
         # Patch find_existing_pr to return None (no existing PR)
-        with patch("autoswe.tracking.api._gh_request", fake_gh_request), \
+        with patch("autoswe.providers.github.api._gh_request", fake_gh_request), \
              patch("autoswe.providers.github.vcs.GitHubVCS.find_existing_pr", return_value=None), \
              patch("autoswe.vcs.ship.preflight_pr", return_value=(True, "")):
             from autoswe.vcs.ship import open_pr
@@ -467,7 +467,7 @@ class TestPRContent:
         def fake_gh_request(method, path, token, body=None, **kw):
             return github_fake.handle_request(method, path, token, body=body)
 
-        with patch("autoswe.tracking.api._gh_request", fake_gh_request), \
+        with patch("autoswe.providers.github.api._gh_request", fake_gh_request), \
              patch("autoswe.providers.github.vcs.GitHubVCS.find_existing_pr", return_value=existing_pr), \
              patch("autoswe.vcs.ship.preflight_pr", return_value=(True, "")):
             from autoswe.vcs.ship import open_pr

@@ -326,20 +326,16 @@ class AzureTracker:
         cold-start (re-fetch) paths normalize identically. Returns
         ``{"url", "name", "resource_size"}`` dicts in document order.
         """
-        refs: list[dict] = []
-        for rel in relations or []:
-            if not isinstance(rel, dict) or rel.get("rel") != "AttachedFile":
-                continue
-            url = rel.get("url")
-            if not url:
-                continue
-            attrs = rel.get("attributes") or {}
-            refs.append({
-                "url": url,
-                "name": attrs.get("name") or None,
-                "resource_size": attrs.get("resourceSize"),
-            })
-        return refs
+        from autoswe.attachments.azure import discover_azure_attachments
+
+        return [
+            {
+                "url": ref.url,
+                "name": ref.name,
+                "resource_size": ref.resource_size,
+            }
+            for ref in discover_azure_attachments(relations)
+        ]
 
     def fetch_comments(self, issue_number: int) -> list[NormalizedComment]:
         """Fetch all comments on a work item.

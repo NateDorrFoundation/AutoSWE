@@ -17,12 +17,9 @@ Registered tool name (Claude SDK prefix):
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
-from urllib import error as url_error
-from urllib import request
 
 from mcp.types import TextContent
 
@@ -34,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from autoswe.core.constants import GH_API_VERSION  # noqa: E402
+from autoswe.core.http_client import http_json_request  # noqa: E402
 
 # mcp SDK version tolerance (mirrors autoswe_comment_server.py):
 #   mcp >= 2.0 exposes the high-level MCPServer (.tool() decorator, run_stdio_async)
@@ -75,15 +73,14 @@ def _http(method: str, url: str, body: dict | None) -> dict:
     if PROVIDER == "github":
         headers["Authorization"] = f"Bearer {TOKEN}"
 
-    data = json.dumps(body).encode() if body else None
-    req = request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except url_error.HTTPError as e:
-        content = e.read().decode() if hasattr(e, "read") else ""
-        raise RuntimeError(f"HTTP {e.code}: {content}") from e
+    return http_json_request(
+        method,
+        url,
+        headers=headers,
+        body=body,
+        timeout=30,
+        max_retries=1,
+    )
 
 
 def _post_inline_comment(file: str, line: int, body: str) -> str:

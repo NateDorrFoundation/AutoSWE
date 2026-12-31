@@ -23,8 +23,10 @@ from autoswe.providers.base import CIStatus, IssueTracker, NormalizedComment, VC
 from autoswe.providers.factory import get_vcs
 from autoswe.tracking.comments import BOT_MARKER, record_bot_comment_id
 from autoswe.tracking.labels import CI_WATCH_STATUSES
+from autoswe.vcs import worktree as worktree_mod
 from autoswe.vcs.linkage import ensure_links
 from autoswe.vcs.pr_gate import preflight_pr
+from autoswe.vcs.ship import build_pr_body, resolve_pr_base_branch
 
 dbg = get_debug_logger()
 
@@ -285,18 +287,27 @@ def apply_effect(
             elif task_entry and body == f"Fixes #{issue_num}":
                 # Backwards compat: old emit code produced bare body.
                 # Rebuild from queue entry data if available.
-                issue_body = task_entry.get("body", "") or ""
-                fix_summary = task_entry.get("fix_summary", "") or ""
-                body_parts = [f"Fixes #{issue_num}"]
-                if issue_body:
-                    body_parts.append(f"**Issue:**\n\n{issue_body}")
-                if fix_summary:
-                    body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
-                body_parts.append("\nOpened by autoSWE.")
-                body = "\n\n".join(body_parts)
+                body = build_pr_body(
+                    issue_num,
+                    issue_body=task_entry.get("body", "") or "",
+                    fix_summary=task_entry.get("fix_summary", "") or "",
+                )
+            base_branch = effect.pr_base or "main"
+            if cfg is not None:
+                owner = repo_cfg.get("owner", "")
+                repo = repo_cfg.get("repo", "")
+                token = repo_cfg.get("pat") or repo_cfg.get("token", "")
+                provider = repo_cfg.get("provider", "github")
+                try:
+                    wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
+                except Exception:
+                    wt = None
+                base_branch, _ = resolve_pr_base_branch(
+                    wt, base_branch, owner=owner, repo=repo, token=token, provider=provider,
+                )
             pr = vcs.open_pull_request(
                 branch=branch,
-                base=effect.pr_base or "main",
+                base=base_branch,
                 title=effect.pr_title or "",
                 body=body,
             )

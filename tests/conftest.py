@@ -132,7 +132,7 @@ def mock_gh_request(monkeypatch, gh_route_table):
                 return response
         raise RuntimeError(f"unstubbed gh request: {method} {path}")
 
-    import autoswe.tracking.api as gh_module
+    import autoswe.providers.github.api as gh_module
     monkeypatch.setattr(gh_module, "_gh_request", fake_request)
     fake_request.calls = calls
     return fake_request
@@ -183,7 +183,7 @@ def mock_gh_post_comment(monkeypatch, gh_route_table):
                 return response
         raise RuntimeError(f"unstubbed gh request: {method} {path}")
 
-    import autoswe.tracking.api as gh_module
+    import autoswe.providers.github.api as gh_module
     monkeypatch.setattr(gh_module, "gh_post_comment", fake_post)
     monkeypatch.setattr(gh_module, "_gh_request", fake_gh_request)
     # Also patch the names imported into other autoswe modules.

@@ -10,7 +10,7 @@ from autoswe.core.constants import GIT_TEXT_ARGS
 from autoswe.core.logging_utils import get_debug_logger
 from autoswe.core.redact import redact_outbound
 from autoswe.providers.base import Capability, CIFailure, CIStatus, LinkageState, PRResult
-from autoswe.tracking.api import gh_get, gh_patch, gh_post
+from autoswe.providers.github.api import gh_get, gh_patch, gh_post
 
 dbg = get_debug_logger()
 
@@ -45,6 +45,10 @@ class GitHubVCS:
     def clone_url(self) -> str:
         """Return the full HTTPS clone URL with embedded token."""
         return f"https://x-access-token:{self._token}@github.com/{self._owner}/{self._repo}.git"
+
+    def format_pr_ref(self, pr_url: str, number: int | None) -> str:
+        """Return the PR reference to embed in a posted comment (full URL on GitHub)."""
+        return pr_url
 
     def branch_name(self, issue_number: int) -> str:
         """Return the branch name for an issue."""

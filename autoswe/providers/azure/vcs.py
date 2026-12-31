@@ -172,6 +172,15 @@ class AzureVCS:
             f"dev.azure.com/{self._org_enc}/{self._project_enc}/_git/{self._repo_enc}"
         )
 
+    def format_pr_ref(self, pr_url: str, number: int | None) -> str:
+        """Return the PR reference to embed in a posted comment (``!N`` on Azure)."""
+        if number is not None:
+            return f"!{number}"
+        tail = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        if tail.isdigit():
+            return f"!{tail}"
+        return pr_url
+
     def branch_name(self, issue_number: int) -> str:
         """Return the branch name for an issue."""
         return f"autoswe/issue-{issue_number}"

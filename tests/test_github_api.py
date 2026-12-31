@@ -1,4 +1,4 @@
-"""Tests for autoswe.tracking.api — HTTP layer with urllib mocked."""
+"""Tests for autoswe.providers.github.api — HTTP layer with urllib mocked."""
 
 import json
 import urllib.error
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from autoswe.tracking.api import _gh_request, gh_get_all
+from autoswe.providers.github.api import _gh_request, gh_get_all
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -128,7 +128,7 @@ def test_gh_request_retries_on_500(mocker):
 def test_gh_get_all_single_page():
     """Returns all items when fewer than per_page results."""
     items = [{"id": i} for i in range(5)]
-    with patch("autoswe.tracking.api.gh_get", return_value=items):
+    with patch("autoswe.providers.github.api.gh_get", return_value=items):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert result == items
 
@@ -143,7 +143,7 @@ def test_gh_get_all_stops_on_empty_page():
         call_count["n"] += 1
         return result
 
-    with patch("autoswe.tracking.api.gh_get", side_effect=fake_get):
+    with patch("autoswe.providers.github.api.gh_get", side_effect=fake_get):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert len(result) == 100
 
@@ -160,7 +160,7 @@ def test_gh_get_all_stops_when_less_than_100():
         call_count["n"] += 1
         return result
 
-    with patch("autoswe.tracking.api.gh_get", side_effect=fake_get):
+    with patch("autoswe.providers.github.api.gh_get", side_effect=fake_get):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert len(result) == 147
 
@@ -200,7 +200,7 @@ def test_gh_request_dns_failure():
 
 def test_gh_get_all_empty_result():
     """Returns empty list when no results."""
-    with patch("autoswe.tracking.api.gh_get", return_value=[]):
+    with patch("autoswe.providers.github.api.gh_get", return_value=[]):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert result == []
 

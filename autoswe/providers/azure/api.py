@@ -7,13 +7,10 @@ paging.
 from __future__ import annotations
 
 import base64
-import json
-import time
-from urllib import error as url_error
-from urllib import request
 from urllib.parse import quote as url_quote
 
-from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
+from autoswe.core.http_client import http_json_request, parse_retry_after
+from autoswe.core.logging_utils import get_debug_logger, log
 
 dbg = get_debug_logger()
 
@@ -84,43 +81,31 @@ def _ado_request(
     if content_type:
         headers["Content-Type"] = content_type
 
-    for attempt in range(max_retries):
-        data = json.dumps(body).encode() if body else None
-        req = request.Request(path, data=data, method=method, headers=headers)
-        try:
-            with request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-                if not raw:
-                    return {}
-                try:
-                    return json.loads(raw)
-                except json.JSONDecodeError as e:
-                    snippet = raw.decode(errors="replace")[:300]
-                    raise RuntimeError(
-                        f"Azure API {path} -> HTTP {resp.status} returned non-JSON: {mask_sensitive(snippet)}"
-                    ) from e
-        except url_error.HTTPError as e:
-            content = e.read().decode() if hasattr(e, "read") else ""
-            if e.code == 429 and attempt < max_retries - 1:
-                retry_after = e.headers.get("Retry-After")
-                ms_255 = e.headers.get("x-ms-retry-after-ms")
-                if retry_after:
-                    wait = float(retry_after)
-                elif ms_255:
-                    wait = max(60, float(ms_255) / 1000)
-                else:
-                    wait = 30
-                log(f"[RATELIM] Azure 429. Waiting {wait:.0f}s")
-                time.sleep(wait)
-                continue
-            elif e.code >= 500 and attempt < max_retries - 1:
-                wait = (2 ** attempt) + 5
-                dbg.warning("_ado_request: server error %d attempt %d/%d: sleeping %ds",
-                            e.code, attempt + 1, max_retries, wait)
-                time.sleep(wait)
-                continue
+    def _handle_rate_limit(e, content: str, attempt: int, retries: int) -> float | None:
+        if e.code == 429 and attempt < retries - 1:
+            retry_after = e.headers.get("Retry-After") if e.headers is not None else None
+            ms_255 = e.headers.get("x-ms-retry-after-ms") if e.headers is not None else None
+            if retry_after:
+                parsed = parse_retry_after(retry_after)
+                wait = parsed if parsed is not None else 30.0
+            elif ms_255:
+                wait = max(60, float(ms_255) / 1000)
             else:
-                raise RuntimeError(f"Azure API {path} -> HTTP {e.code}: {mask_sensitive(content)}") from e
+                wait = 30
+            log(f"[RATELIM] Azure 429. Waiting {wait:.0f}s")
+            return wait
+        return None
+
+    return http_json_request(
+        method,
+        path,
+        headers=headers,
+        body=body,
+        timeout=30,
+        max_retries=max_retries,
+        error_label=f"Azure API {path}",
+        rate_limit_handler=_handle_rate_limit,
+    )
 
 
 def ado_get(path: str, pat: str, max_retries: int = 3) -> dict:

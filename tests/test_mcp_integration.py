@@ -28,7 +28,7 @@ def make_task(comment_id=12345, token="ghp_fake", session_id=None):
     }
 
 
-FETCH_COMMENTS_PATCH = patch("autoswe.tracking.api._fetch_comments", return_value=[])
+FETCH_COMMENTS_PATCH = patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 # ---------------------------------------------------------------------------

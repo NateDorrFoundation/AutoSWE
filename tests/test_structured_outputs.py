@@ -25,7 +25,7 @@ from autoswe.harness.runner import RunResult
 # importable across test files in this suite — no ``tests/__init__.py``). The
 # shapes match tests/test_planner_returns.py and tests/test_reviewer_returns.py.
 
-_FETCH_COMMENTS_PATCH = patch("autoswe.tracking.api._fetch_comments", return_value=[])
+_FETCH_COMMENTS_PATCH = patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 def _plan_task():

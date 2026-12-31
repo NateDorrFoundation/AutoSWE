@@ -42,7 +42,7 @@ def _fetch_comments_patch():
     ExitStack does not fully clean up internal _patching bookkeeping, leaving
     the target permanently mocked for subsequent tests).
     """
-    return patch("autoswe.tracking.api._fetch_comments", return_value=[])
+    return patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 FAKE_COMMIT_RESULT = {

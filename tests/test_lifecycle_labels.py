@@ -1,6 +1,10 @@
 """Tests for label management helpers."""
 
-from autoswe.tracking.assignment import _auto_assign_issue
+from autoswe.providers.github.assignment import _auto_assign_issue
+from autoswe.providers.github.labels import (
+    _ensure_repo_labels,
+    _set_autoswe_status,
+)
 from autoswe.tracking.labels import (
     _CMD_TO_KIND,
     AUTOSWE_LABELS,
@@ -9,9 +13,7 @@ from autoswe.tracking.labels import (
     RUNNING_STATUSES,
     SHIPPING_BLOCKING_STATUSES,
     VALID_STATUSES,
-    _ensure_repo_labels,
     _kind_from_command,
-    _set_autoswe_status,
     _validate_status,
     completed_status_for,
     running_status_for,

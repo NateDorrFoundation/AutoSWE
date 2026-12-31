@@ -20,12 +20,12 @@ skipped. A missing attachment is never a task failure.
 """
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from urllib import request
 
 from autoswe.attachments import downloads
+from autoswe.core.http_client import http_json_request
 from autoswe.core.logging_utils import get_debug_logger
 
 dbg = get_debug_logger()
@@ -118,14 +118,21 @@ def fetch_html_body(
     else:
         path = f"/repos/{owner}/{repo}/issues/{issue_num}"
     url = f"https://api.github.com{path}"
-    req = request.Request(url, headers={
+    headers = {
         "Authorization": f"Bearer {token}",
         "Accept": _HTML_ACCEPT,
-    }, method="GET")
-    open_url = opener if opener is not None else request.urlopen
+    }
     try:
-        with open_url(req, timeout=30) as resp:
-            return json.loads(resp.read() or b"{}").get("body_html", "") or ""
+        data = http_json_request(
+            "GET",
+            url,
+            headers=headers,
+            timeout=30,
+            max_retries=1,
+            opener=opener,
+            error_label=f"GitHub API {path}",
+        )
+        return data.get("body_html", "") or ""
     except Exception as e:
         dbg.debug("attachments: html re-fetch failed for %s: %s", path, e)
         return ""

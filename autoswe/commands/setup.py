@@ -122,7 +122,7 @@ def _gh_list_repos(token: str) -> list[str]:
     # Deferred import: avoids pulling in the tracking/api module when this function isn't called,
     # keeping wizard startup fast.  Wrapped so a missing dependency doesn't crash setup.
     try:
-        from autoswe.tracking.api import fetch_owned_repos
+        from autoswe.providers.github.api import fetch_owned_repos
         return fetch_owned_repos(token)
     except Exception:  # pragma: no cover — network/provider failures during setup are expected fallbacks
         return []

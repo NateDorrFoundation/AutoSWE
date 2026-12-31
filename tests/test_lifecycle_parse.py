@@ -7,6 +7,7 @@ import pytest
 
 from autoswe.commands.parser import parse_catchup_args, parse_slash_command
 from autoswe.core.slug import make_slug, slug_to_filename
+from autoswe.providers.github.labels import _get_autoswe_status
 from autoswe.tracking.comments import (
     _find_last_bot_comment_ts,
     _find_last_completion,
@@ -16,7 +17,6 @@ from autoswe.tracking.comments import (
     _is_autoswe_bot_comment,
     _normalize_body,
 )
-from autoswe.tracking.labels import _get_autoswe_status
 from tests.conftest import load_fixture
 
 # ---------------------------------------------------------------------------

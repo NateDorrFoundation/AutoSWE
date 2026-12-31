@@ -283,6 +283,13 @@ class VCSProvider(Protocol):
     def clone_url(self) -> str:
         """Return the full clone URL (with auth)."""
 
+    def format_pr_ref(self, pr_url: str, number: int | None) -> str:
+        """Return the PR reference to embed in a posted comment.
+
+        GitHub returns the clickable URL; Azure returns the ``!N`` short-link
+        when the number is known.
+        """
+
     def branch_name(self, issue_number: int) -> str:
         """Return the branch name for an issue — the single source of the
         branch convention for the whole codebase."""
