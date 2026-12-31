@@ -1,6 +1,10 @@
 """Tests for label management helpers."""
 
-from autoswe.tracking.assignment import _auto_assign_issue
+from autoswe.providers.github.assignment import _auto_assign_issue
+from autoswe.providers.github.labels import (
+    _ensure_repo_labels,
+    _set_autoswe_status,
+)
 from autoswe.tracking.labels import (
     _CMD_TO_KIND,
     AUTOSWE_LABELS,
@@ -9,9 +13,7 @@ from autoswe.tracking.labels import (
     RUNNING_STATUSES,
     SHIPPING_BLOCKING_STATUSES,
     VALID_STATUSES,
-    _ensure_repo_labels,
     _kind_from_command,
-    _set_autoswe_status,
     _validate_status,
     completed_status_for,
     running_status_for,
@@ -305,6 +307,12 @@ def test_catchup_kind_and_statuses_are_registered():
     assert {"catching_up", "caught_up"} <= VALID_STATUSES
     assert "autoswe:catching_up" in AUTOSWE_LABELS
     assert "autoswe:caught_up" in AUTOSWE_LABELS
+
+
+def test_kind_from_command_skip_and_abort():
+    """/skip and /abort must map to their own action kinds, not fall back to 'fix'."""
+    assert _kind_from_command("/skip") == "skip"
+    assert _kind_from_command("/abort") == "abort"
 
 
 def test_review_ready_empty_body_without_verdict_fails_closed():

@@ -1,6 +1,9 @@
 """Tests for autoswe.core.redact — worktree path masking."""
 from __future__ import annotations
 
+import time
+
+from autoswe.core import config
 from autoswe.core.redact import _worktree_leaf, redact_worktree_paths
 
 
@@ -22,6 +25,24 @@ class TestWorktreeLeaf:
     def test_absolute_windows_leaf(self, monkeypatch):
         monkeypatch.setenv("WORKTREE_DIR", "C:\\dev\\wt")
         assert _worktree_leaf() == "wt"
+
+    def test_reads_config_file_when_env_unset(self, monkeypatch, tmp_path):
+        env_file = tmp_path / "autoswe.env"
+        env_file.write_text("WORKTREE_DIR=/srv/custom_wt\n")
+        monkeypatch.delenv("WORKTREE_DIR", raising=False)
+        monkeypatch.setattr(config, "CONFIG_FILE", env_file)
+        assert _worktree_leaf() == "custom_wt"
+
+    def test_env_overrides_config_file(self, monkeypatch, tmp_path):
+        env_file = tmp_path / "autoswe.env"
+        env_file.write_text("WORKTREE_DIR=/srv/config_wt\n")
+        monkeypatch.setenv("WORKTREE_DIR", "/opt/env_wt")
+        monkeypatch.setattr(config, "CONFIG_FILE", env_file)
+        assert _worktree_leaf() == "env_wt"
+
+    def test_trailing_slash_root_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("WORKTREE_DIR", "/")
+        assert _worktree_leaf() == "worktrees"
 
 
 class TestRedactWorktreePaths:
@@ -115,3 +136,19 @@ class TestRedactWorktreePaths:
         result = redact_worktree_paths(text)
         assert ".../agent_cache/" in result
         assert "var" not in result
+
+    def test_partial_segment_name_unchanged(self, monkeypatch):
+        """A segment that only starts with the leaf name must not be redacted."""
+        monkeypatch.delenv("WORKTREE_DIR", raising=False)
+        text = "/home/u/worktrees_backup/a/b"
+        assert redact_worktree_paths(text) == text
+
+    def test_redos_regression_long_separators(self, monkeypatch):
+        """Pathological separator runs must complete in linear time."""
+        monkeypatch.delenv("WORKTREE_DIR", raising=False)
+        for payload in ("/" * 50000 + "x", "\\" * 50000 + "worktrees"):
+            start = time.monotonic()
+            result = redact_worktree_paths(payload)
+            elapsed = time.monotonic() - start
+            assert result == payload
+            assert elapsed < 1.0

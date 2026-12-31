@@ -57,7 +57,35 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
+from autoswe.harness.backends._common import (
+    MAX_DELTA_CHARS as _MAX_DELTA_CHARS,
+)
+from autoswe.harness.backends._common import (
+    MAX_LINE_BYTES as _MAX_LINE_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STDERR_BYTES as _MAX_STDERR_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STREAM_BYTES as _MAX_STREAM_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MCP_COMMENT_TOOL_KINDS as _MCP_COMMENT_TOOL_KINDS,
+)
+from autoswe.harness.backends._common import (
+    coerce_args as _coerce_args,
+)
+from autoswe.harness.backends._common import (
+    fire_delta_progress as _common_fire_delta_progress,
+)
+from autoswe.harness.backends._common import (
+    mcp_comment_active as _mcp_comment_active,
+)
+from autoswe.harness.backends._common import (
+    resolve_cli_path,
+    resolve_windows_shim,
+)
 from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
@@ -68,11 +96,6 @@ from autoswe.harness.mcp_config import (
     pi_mcp_json_path,
 )
 
-# Max bytes allowed on stdout/stderr pipes before we truncate and flag the
-# turn as failed.  Prevents pipe-buffer deadlock (~64KB on Linux) and
-# unbounded memory growth when the child produces pathological output.
-# Mirrors codex.py's bound.
-_MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
 _dbg = get_debug_logger()
 
 # Bundled Pi extension that bounds tool results at the source (before
@@ -93,6 +116,62 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
 # Default tool allowlist when RunSpec.mode is unset (fresh interactive-ish
 # run): the read_write set, since a /fix run is a full-work phase.
 _DEFAULT_TOOLS = _MODE_TOOLS["read_write"]
+
+# Mapping from pi provider id (auth.json key in docs/pi/providers.md) to the
+# environment variable pi reads for that provider's API key.  Used to inject
+# profile ``api_key`` via subprocess env instead of ``--api-key`` on argv
+# (which exposes the secret in process listings).
+_PROVIDER_API_KEY_ENV: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "ant-ling": "ANT_LING_API_KEY",
+    "azure-openai-responses": "AZURE_OPENAI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "nvidia": "NVIDIA_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "amazon-bedrock": "AWS_BEARER_TOKEN_BEDROCK",
+    "mistral": "MISTRAL_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "cloudflare-ai-gateway": "CLOUDFLARE_API_KEY",
+    "cloudflare-workers-ai": "CLOUDFLARE_API_KEY",
+    "xai": "XAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "vercel-ai-gateway": "AI_GATEWAY_API_KEY",
+    "zai": "ZAI_API_KEY",
+    "zai-coding-cn": "ZAI_CODING_CN_API_KEY",
+    "opencode": "OPENCODE_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
+    "radius": "RADIUS_API_KEY",
+    "huggingface": "HF_TOKEN",
+    "fireworks": "FIREWORKS_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "baseten": "BASETEN_API_KEY",
+    "kimi-coding": "KIMI_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "minimax-cn": "MINIMAX_CN_API_KEY",
+    "qwen-token-plan": "QWEN_TOKEN_PLAN_API_KEY",
+    "qwen-token-plan-individual": "QWEN_TOKEN_PLAN_API_KEY",
+    "qwen-token-plan-cn": "QWEN_TOKEN_PLAN_CN_API_KEY",
+    "xiaomi": "XIAOMI_API_KEY",
+    "xiaomi-token-plan-cn": "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "xiaomi-token-plan-ams": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+}
+
+
+def _resolve_api_key_env_var(harness_cfg: dict, model: str) -> str | None:
+    """Resolve the provider API key environment variable name for a pi run.
+
+    Checks ``harness_cfg["provider"]`` first; if empty and ``model`` uses the
+    ``provider/model`` form, falls back to the prefix before ``/``.  Returns
+    ``None`` when the provider is unknown/custom or cannot be determined.
+    """
+    provider = str(harness_cfg.get("provider") or "").strip().lower()
+    if not provider and "/" in model:
+        provider = model.split("/", 1)[0].strip().lower()
+    return _PROVIDER_API_KEY_ENV.get(provider)
+
 
 # ask_question is ALWAYS excluded: there is no per-tool approval callback in
 # --mode json (no "can_use_tool" capability), so a non-interactive run can
@@ -118,18 +197,6 @@ _MCP_COMMENT_TOOL_NAMES: tuple[str, ...] = (
 # name, dashes -> underscores; "autoswe_comment" passes through unchanged).
 # It is a container that takes {tool, args} just like the generic "mcp" tool.
 _MCP_COMMENT_NAMESPACE_PROXY_NAME = "mcp__autoswe_comment"
-
-
-def _mcp_comment_active(spec: RunSpec) -> bool:
-    """True when the run's ``spec.mcp_servers`` names the autoswe_comment server.
-
-    This is the Phase 2 trigger: it both injects the three tool names into the
-    --tools allowlist (via _tools_for_spec) and, when observed on the stream,
-    feeds the RunResult.plan_posted / question_posted flags.
-    """
-    servers = spec.mcp_servers or {}
-    cfg = servers.get("autoswe_comment") if isinstance(servers, dict) else None
-    return isinstance(cfg, dict)
 
 
 # ---------- Streaming accumulator ----------
@@ -175,6 +242,7 @@ class _PiAccumulator:
     # process was killed mid-stream).  Keyed by the delta's contentIndex so a
     # multi-block message (text + thinking interleaved) is reassembled in order.
     _delta_by_index: dict[int, list[str]] = field(default_factory=dict)
+    _delta_chars: int = 0
     # Per-contentIndex cumulative character position for delta-progress
     # throttling (see _fire_delta_progress).
     _delta_streamed: dict[int, int] = field(default_factory=dict)
@@ -494,12 +562,7 @@ def _resolve_pi_executable(cli_path: str | None) -> tuple[str, list[str]]:
     path = (cli_path or "").strip()
     if not path:
         path = shutil.which("pi") or "pi"
-    # On native Windows (os.name == "nt") the npm install resolves to a
-    # .cmd/.bat shim that CreateProcess cannot run directly — invoke through
-    # `cmd /c`.
-    if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
-        return path, ["cmd", "/c"]
-    return path, []
+    return resolve_windows_shim(path)
 
 
 def _tools_for_spec(spec: RunSpec) -> list[str]:
@@ -600,12 +663,9 @@ def _build_argv(
     if bool(harness_cfg.get("approve_project", True)):
         cmd.append("--approve")
 
-    # API key (overrides environment).  The env-precedence handling for the
-    # key also happens in the subprocess env below; the --api-key flag makes
-    # it explicit and wins over env vars per docs/pi/usage.md.
-    api_key = str(harness_cfg.get("api_key") or "").strip()
-    if api_key:
-        cmd.extend(["--api-key", api_key])
+    # API key is NOT passed via --api-key on argv (exposes secrets in process
+    # listings).  PiBackend._run_async injects it into the subprocess env via
+    # the provider's documented environment variable (_PROVIDER_API_KEY_ENV).
 
     # Session flags (fresh / resume / fork).
     if spec.fork_session and spec.resume:
@@ -671,35 +731,7 @@ def _assistant_text(message: dict) -> str:
     return "\n".join(p for p in parts if p)
 
 
-# The three autoswe_comment tools and the accumulator flag / progress action
-# each drives.  ``post_plan`` / ``post_question`` set the RunResult
-# already-posted flags (the comment is already on the thread); ``update_progress``
-# fires the live progress callback with its body.
-_MCP_COMMENT_TOOL_KINDS: tuple[tuple[str, str], ...] = (
-    ("post_plan", "plan"),
-    ("post_question", "question"),
-    ("update_progress", "progress"),
-)
-
-
-def _coerce_args(value) -> dict:
-    """Coerce a tool-call ``args`` value into a dict.
-
-    The pi-mcp-adapter accepts a proxy's ``args`` as either an object or a JSON
-    string ("object args; JSON string also accepted" — the generic ``mcp`` tool's
-    documented shape), so the nested args may arrive either way.  Returns ``{}``
-    for anything that is not (or does not parse into) a dict.
-    """
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except (json.JSONDecodeError, ValueError):
-            return {}
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
+# The three autoswe_comment tools and their logical roles (shared via _common).
 
 
 def _classify_mcp_comment_call(event: dict) -> tuple[str | None, str]:
@@ -784,14 +816,7 @@ def _fire_delta_progress(acc: _PiAccumulator, callback, index: int, delta: str) 
     first delta for a content index and again once the accumulated text has
     grown by ~80 chars since the last fire (mirrors codex._fire_delta_progress).
     """
-    if not callback or not delta:
-        return
-    streamed = acc._delta_streamed.get(index, 0) + len(delta)
-    acc._delta_streamed[index] = streamed
-    fired_at = acc._delta_fired_at.get(index, -1)
-    if fired_at < 0 or streamed - fired_at >= 80:
-        acc._delta_fired_at[index] = streamed
-        callback(delta[:120])
+    _common_fire_delta_progress(acc._delta_streamed, acc._delta_fired_at, callback, index, delta)
 
 
 def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
@@ -843,8 +868,12 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
             delta = ame.get("delta")
             if sub == "text_delta" and isinstance(delta, str) and delta:
                 # Natural-language text: accumulate for the RunResult.text
-                # fallback AND fire live progress.
-                acc._delta_by_index.setdefault(index, []).append(delta)
+                # fallback (capped at _MAX_DELTA_CHARS) AND fire live progress.
+                remaining = _MAX_DELTA_CHARS - acc._delta_chars
+                if remaining > 0:
+                    chunk = delta[:remaining]
+                    acc._delta_by_index.setdefault(index, []).append(chunk)
+                    acc._delta_chars += len(chunk)
                 _fire_delta_progress(acc, callback, index, delta)
             elif sub == "thinking_delta" and isinstance(delta, str) and delta:
                 # Reasoning: progress-only, NEVER accumulated into the text
@@ -867,6 +896,7 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
                     acc.text = text
                     # Release accumulated deltas now that authoritative text won.
                     acc._delta_by_index.clear()
+                    acc._delta_chars = 0
                     acc._delta_streamed.clear()
                     acc._delta_fired_at.clear()
                     if callback:
@@ -1065,26 +1095,38 @@ class PiBackend:
                 "'anthropic/claude-sonnet-4-5' or a configured model id."
             )
 
-        pi_path, prefix_args = _resolve_pi_executable(spec.cli_path)
+        pi_path, prefix_args = _resolve_pi_executable(resolve_cli_path(spec, harness_cfg))
         cmd = _build_argv(spec, harness_cfg, pi_path, prefix_args, pinned_id)
 
-        # Build environment.  Precedence identical in spirit to the other
-        # backends: os.environ < named profile fields < profile "env" <
-        # spec.env_overrides.  Two notes that make pi's chain slightly
-        # different:
-        #   - The API key is NOT injected as an env var: pi's ``--api-key``
-        #     flag (emitted above from the same harness_cfg) already carries
-        #     it and "overrides environment variables" (docs/pi/usage.md), so
-        #     guessing a provider-specific env var name would be redundant
-        #     and unverified.
-        #   - The agent_dir profile field IS a named env field: it maps to
-        #     PI_CODING_AGENT_DIR (pi's config-directory override; default
-        #     ~/.pi/agent).  It sits below profile "env", so an operator can
-        #     still redirect pi's config via ``"env": {"PI_CODING_AGENT_DIR": …}``.
+        # Build environment.  Precedence matches the other backends:
+        # os.environ < named profile fields (agent_dir, api_key) < profile
+        # "env" < spec.env_overrides.
+        #   - ``agent_dir`` maps to PI_CODING_AGENT_DIR (pi's config-directory
+        #     override; default ~/.pi/agent).  It sits below profile "env", so
+        #     an operator can still redirect pi's config via
+        #     ``"env": {"PI_CODING_AGENT_DIR": …}``.
+        #   - ``api_key`` is injected into the provider's documented env var
+        #     (_PROVIDER_API_KEY_ENV) instead of ``--api-key`` on argv so the
+        #     secret is never exposed in process listings.  Profile "env" and
+        #     spec.env_overrides still win over it.
         env = dict(os.environ)
         agent_dir = str(harness_cfg.get("agent_dir") or "").strip()
         if agent_dir:
             env["PI_CODING_AGENT_DIR"] = agent_dir
+        api_key = str(harness_cfg.get("api_key") or "").strip()
+        if api_key:
+            env_var = _resolve_api_key_env_var(harness_cfg, model)
+            if not env_var:
+                provider_label = str(harness_cfg.get("provider") or "").strip() or (
+                    model.split("/", 1)[0].strip() if "/" in model else "<unset>"
+                )
+                raise ValueError(
+                    f"Cannot inject pi 'api_key' for provider '{provider_label}': "
+                    "pi no longer passes api_key via --api-key on argv (to avoid "
+                    "exposing secrets in process listings). Configure the provider's "
+                    "API key environment variable via profile 'env' instead."
+                )
+            env[env_var] = api_key
         env.update(harness_cfg.get("env") or {})
         if spec.env_overrides:
             env.update(spec.env_overrides)
@@ -1156,10 +1198,10 @@ class PiBackend:
                 # Default is 64 KiB: a single JSON event larger than that makes
                 # readline() raise ValueError, which is not a retryable
                 # exception and would crash the poller.  Raise it past
-                # _MAX_STREAM_BYTES so any line the byte budget allows is
+                # _MAX_LINE_BYTES so any line within the single-line budget is
                 # readable; the residual case (line > limit) is caught in
                 # read_stdout_jsonl below.
-                limit=_MAX_STREAM_BYTES + 1,
+                limit=_MAX_LINE_BYTES + 1,
             )
         except FileNotFoundError as e:
             raise RuntimeError(
@@ -1202,7 +1244,7 @@ class PiBackend:
                 log(f"[PI] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
 
         async def read_stderr() -> bytes:
-            """Collect stderr output in chunks, bounded by _MAX_STREAM_BYTES.
+            """Collect stderr output in chunks, bounded by _MAX_STDERR_BYTES.
 
             After the limit is hit, the pipe is drained (discarding data) so
             the child process does not block on a full pipe buffer.
@@ -1216,8 +1258,8 @@ class PiBackend:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
-                if total_bytes > _MAX_STREAM_BYTES:
-                    log(f"[PI] stderr exceeded {_MAX_STREAM_BYTES} bytes — truncating")
+                if total_bytes > _MAX_STDERR_BYTES:
+                    log(f"[PI] stderr exceeded {_MAX_STDERR_BYTES} bytes — truncating")
                     while True:
                         leftover = await process.stderr.read(64 * 1024)
                         if not leftover:
@@ -1234,8 +1276,8 @@ class PiBackend:
             drained (discarding data) so the child does not block.
 
             Also guards the StreamReader limit: the process is spawned with
-            ``limit=_MAX_STREAM_BYTES + 1`` so any line the byte budget
-            allows is readable.  If a single line still exceeds the limit,
+            ``limit=_MAX_LINE_BYTES + 1`` so any line within the single-line
+            budget is readable.  If a single line still exceeds the limit,
             ``readline()`` raises ``ValueError``; we flag the run and drain
             (discarding data) so the child does not block — the run surfaces
             as a backend error (subtype='error'), never a poller crash.
@@ -1249,14 +1291,14 @@ class PiBackend:
                         raw = await process.stdout.readline()
                     except ValueError:
                         # A single JSON event exceeded the StreamReader limit
-                        # (limit=_MAX_STREAM_BYTES + 1).  Fail the run, drain
+                        # (limit=_MAX_LINE_BYTES + 1).  Fail the run, drain
                         # the rest so the child does not block, and let the
                         # returncode/has_error path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
                         log(
                             f"[PI] single JSON line exceeded the StreamReader limit "
-                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                            f"({_MAX_LINE_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
                         )
                         acc.has_error = True
                         # Use read() not readline() — if the child writes
@@ -1316,6 +1358,11 @@ class PiBackend:
             await process.wait()
             log(f"[PI] timeout after {spec.timeout}s — killed process tree")
             raise
+        except asyncio.CancelledError:
+            await kill_tree(process)
+            await process.wait()
+            log("[PI] cancelled — killed process tree")
+            raise
 
         # Reap the process so `returncode` is set. On the Windows proactor
         # event loop, draining the pipes does not reliably mark the process
@@ -1325,19 +1372,38 @@ class PiBackend:
         returncode = await process.wait()
         duration = time.monotonic() - t0
 
+        def _redact_stderr(raw_bytes: bytes) -> str:
+            text = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not text:
+                return ""
+            secrets = [str(harness_cfg.get("api_key") or "")]
+            api_key_env_var = _resolve_api_key_env_var(harness_cfg, model)
+            if api_key_env_var and api_key_env_var in env:
+                secrets.append(str(env.get(api_key_env_var) or ""))
+            secrets.append(str(env.get("AUTOSWE_TOKEN") or ""))
+            for secret in secrets:
+                if secret:
+                    text = text.replace(secret, "***")
+            return mask_sensitive(text) or ""
+
         if returncode != 0:
             log(f"[PI] exit={returncode}")
             # Surface pi's stderr so a startup crash (invalid flag, bad model,
             # MCP/adapter failure, session-store error) is diagnosable instead
             # of the opaque `stream did not reach agent_end`. The JSON stream
             # on stdout carries no diagnostic; the real error is here. Redact
-            # the api key (passed via --api-key) before logging.
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            # the api key, AUTOSWE_TOKEN, and credential patterns before
+            # logging.
+            stderr_text = _redact_stderr(stderr_bytes)
             if stderr_text:
-                api_key = str(harness_cfg.get("api_key") or "")
-                if api_key:
-                    stderr_text = stderr_text.replace(api_key, "***")
                 log(f"[PI] stderr (exit={returncode}): {stderr_text[:2000]}")
+        elif b"Extension error" in stderr_bytes:
+            # PI's print-mode writes extension runtime errors to stderr rather
+            # than emitting stdout extension_error events, so surface them even
+            # on rc=0 runs.
+            stderr_text = _redact_stderr(stderr_bytes)
+            if stderr_text:
+                log(f"[WARN][PI] extension error on stderr (exit=0): {stderr_text[:2000]}")
 
         # Determine subtype from exit code and in-stream errors.
         # asyncio.subprocess uses negative values for signal-killed processes

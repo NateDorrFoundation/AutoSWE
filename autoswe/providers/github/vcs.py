@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+from urllib.parse import quote
 
 from autoswe.core.constants import GIT_TEXT_ARGS
 from autoswe.core.logging_utils import get_debug_logger
 from autoswe.core.redact import redact_outbound
 from autoswe.providers.base import Capability, CIFailure, CIStatus, LinkageState, PRResult
-from autoswe.tracking.api import gh_get, gh_patch, gh_post
+from autoswe.providers.github.api import gh_get, gh_patch, gh_post
 
 dbg = get_debug_logger()
 
@@ -36,12 +38,18 @@ class GitHubVCS:
         self._owner = repo_cfg.get("owner", "")
         self._repo = repo_cfg.get("repo", "")
         self._token = repo_cfg.get("pat", "") or repo_cfg.get("token", "")
+        self._owner_enc = quote(self._owner, safe="")
+        self._repo_enc = quote(self._repo, safe="")
 
     # ---- Protocol: VCSProvider ----
 
     def clone_url(self) -> str:
         """Return the full HTTPS clone URL with embedded token."""
         return f"https://x-access-token:{self._token}@github.com/{self._owner}/{self._repo}.git"
+
+    def format_pr_ref(self, pr_url: str, number: int | None) -> str:
+        """Return the PR reference to embed in a posted comment (full URL on GitHub)."""
+        return pr_url
 
     def branch_name(self, issue_number: int) -> str:
         """Return the branch name for an issue."""
@@ -50,10 +58,11 @@ class GitHubVCS:
     def find_existing_pr(self, branch: str) -> PRResult | None:
         """Check if a PR for the branch already exists."""
         try:
+            env = {**os.environ, "GH_TOKEN": self._token} if self._token else None
             result = subprocess.run(
                 ["gh", "pr", "list", "--repo", f"{self._owner}/{self._repo}",
                  "--head", branch, "--json", "number,url", "--limit", "1"],
-                capture_output=True, text=True, timeout=30, **GIT_TEXT_ARGS,
+                capture_output=True, text=True, timeout=30, env=env, **GIT_TEXT_ARGS,
             )
             if result.returncode != 0:
                 pass  # fall through to API
@@ -67,8 +76,9 @@ class GitHubVCS:
 
         # API fallback when gh CLI is unavailable
         try:
+            head_enc = f"{self._owner_enc}:{quote(branch, safe='')}"
             prs = gh_get(
-                f"/repos/{self._owner}/{self._repo}/pulls?head={self._owner}:{branch}&state=open",
+                f"/repos/{self._owner_enc}/{self._repo_enc}/pulls?head={head_enc}&state=open",
                 self._token,
                 max_retries=1,
             )
@@ -88,6 +98,8 @@ class GitHubVCS:
         base: str,
         title: str,
         body: str,
+        *,
+        link_issue: bool = True,
     ) -> PRResult:
         """Open a GitHub pull request via gh CLI or API fallback.
 
@@ -100,6 +112,7 @@ class GitHubVCS:
 
         # gh CLI
         try:
+            env = {**os.environ, "GH_TOKEN": self._token} if self._token else None
             result = subprocess.run(
                 [
                     "gh", "pr", "create",
@@ -109,7 +122,7 @@ class GitHubVCS:
                     "--title", safe_title,
                     "--body", safe_body,
                 ],
-                capture_output=True, text=True, timeout=60, **GIT_TEXT_ARGS,
+                capture_output=True, text=True, timeout=60, env=env, **GIT_TEXT_ARGS,
             )
             if result.returncode == 0:
                 url = result.stdout.strip()
@@ -245,6 +258,21 @@ class GitHubVCS:
             f"{[e.get('message', str(e)) for e in errors]}"
         )
 
+    def _fetch_check_runs(self, sha: str) -> list[dict]:
+        """Fetch check-runs for *sha*, paginating with ``per_page=100``."""
+        all_runs: list[dict] = []
+        for page in range(1, 11):
+            resp = gh_get(
+                f"/repos/{self._owner_enc}/{self._repo_enc}/commits/{sha}/check-runs"
+                f"?per_page=100&page={page}",
+                self._token, max_retries=1,
+            )
+            page_runs = resp.get("check_runs", [])
+            all_runs.extend(page_runs)
+            if len(page_runs) < 100:
+                break
+        return all_runs
+
     def get_ci_status(self, branch: str, ref_sha: str | None = None) -> CIStatus:
         """Combine check-runs and legacy commit status into one CIStatus.
 
@@ -260,8 +288,9 @@ class GitHubVCS:
         sha = ref_sha
         if not sha:
             try:
+                branch_enc = quote(branch, safe="")
                 commit = gh_get(
-                    f"/repos/{self._owner}/{self._repo}/commits/{branch}",
+                    f"/repos/{self._owner_enc}/{self._repo_enc}/commits/{branch_enc}",
                     self._token, max_retries=1,
                 )
                 sha = commit.get("sha")
@@ -283,11 +312,7 @@ class GitHubVCS:
         # absence of data is not the same as absence of CI).
         check_runs_ok = False
         try:
-            check_runs = gh_get(
-                f"/repos/{self._owner}/{self._repo}/commits/{sha}/check-runs",
-                self._token, max_retries=1,
-            )
-            for run in check_runs.get("check_runs", []):
+            for run in self._fetch_check_runs(sha):
                 total += 1
                 name = run.get("name", "check")
                 if run.get("status") != "completed":
@@ -307,7 +332,7 @@ class GitHubVCS:
                 # PAT-friendly fallback.
                 try:
                     runs = gh_get(
-                        f"/repos/{self._owner}/{self._repo}/actions/runs"
+                        f"/repos/{self._owner_enc}/{self._repo_enc}/actions/runs"
                         f"?head_sha={sha}&per_page=100",
                         self._token, max_retries=1,
                     )
@@ -331,7 +356,7 @@ class GitHubVCS:
 
         try:
             status = gh_get(
-                f"/repos/{self._owner}/{self._repo}/commits/{sha}/status",
+                f"/repos/{self._owner_enc}/{self._repo_enc}/commits/{sha}/status",
                 self._token, max_retries=1,
             )
             for s in status.get("statuses", []):
@@ -421,8 +446,9 @@ class GitHubVCS:
         sha = ref_sha
         if not sha:
             try:
+                branch_enc = quote(branch, safe="")
                 commit = gh_get(
-                    f"/repos/{self._owner}/{self._repo}/commits/{branch}",
+                    f"/repos/{self._owner_enc}/{self._repo_enc}/commits/{branch_enc}",
                     self._token, max_retries=1,
                 )
                 sha = commit.get("sha")
@@ -435,12 +461,9 @@ class GitHubVCS:
 
         check_runs_ok = False
         try:
-            check_runs = gh_get(
-                f"/repos/{self._owner}/{self._repo}/commits/{sha}/check-runs",
-                self._token, max_retries=1,
-            )
+            check_runs = self._fetch_check_runs(sha)
             check_runs_ok = True
-            for run in check_runs.get("check_runs", []):
+            for run in check_runs:
                 if len(failures) >= limit:
                     break
                 if run.get("status") != "completed" or run.get("conclusion") not in _FAILURE_CONCLUSIONS:
@@ -456,7 +479,7 @@ class GitHubVCS:
         if not check_runs_ok and len(failures) < limit:
             try:
                 runs = gh_get(
-                    f"/repos/{self._owner}/{self._repo}/actions/runs"
+                    f"/repos/{self._owner_enc}/{self._repo_enc}/actions/runs"
                     f"?head_sha={sha}&per_page=20",
                     self._token, max_retries=1,
                 )

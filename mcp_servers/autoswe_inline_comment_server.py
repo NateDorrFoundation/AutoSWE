@@ -17,12 +17,9 @@ Registered tool name (Claude SDK prefix):
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
-from urllib import error as url_error
-from urllib import request
 
 from mcp.types import TextContent
 
@@ -34,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from autoswe.core.constants import GH_API_VERSION  # noqa: E402
+from autoswe.core.http_client import http_json_request  # noqa: E402
 
 # mcp SDK version tolerance (mirrors autoswe_comment_server.py):
 #   mcp >= 2.0 exposes the high-level MCPServer (.tool() decorator, run_stdio_async)
@@ -54,10 +52,21 @@ except ImportError:
 
 # ---- Env ----
 
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 PROVIDER = os.environ.get("AUTOSWE_PROVIDER", "github").lower()
 OWNER = os.environ.get("AUTOSWE_OWNER", "")
 REPO = os.environ.get("AUTOSWE_REPO", "")
-PR_NUMBER = int(os.environ.get("AUTOSWE_PR_NUMBER", "0"))
+PR_NUMBER = _env_int("AUTOSWE_PR_NUMBER", 0)
 TOKEN = os.environ.get("AUTOSWE_TOKEN", "")
 COMMIT_SHA = os.environ.get("AUTOSWE_COMMIT_SHA", "")
 
@@ -75,15 +84,14 @@ def _http(method: str, url: str, body: dict | None) -> dict:
     if PROVIDER == "github":
         headers["Authorization"] = f"Bearer {TOKEN}"
 
-    data = json.dumps(body).encode() if body else None
-    req = request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except url_error.HTTPError as e:
-        content = e.read().decode() if hasattr(e, "read") else ""
-        raise RuntimeError(f"HTTP {e.code}: {content}") from e
+    return http_json_request(
+        method,
+        url,
+        headers=headers,
+        body=body,
+        timeout=30,
+        max_retries=1,
+    )
 
 
 def _post_inline_comment(file: str, line: int, body: str) -> str:
@@ -105,8 +113,17 @@ def _post_inline_comment(file: str, line: int, body: str) -> str:
 
 # ---- MCP Server ----
 
+_INLINE_COMMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "file": {"type": "string"},
+        "line": {"type": "integer"},
+        "body": {"type": "string"},
+    },
+    "required": ["file", "line", "body"],
+}
 
-@_tool()
+
 async def post_inline_comment(*, file: str, line: int, body: str) -> list[TextContent]:
     """Post an inline review comment on a specific file and line of the PR.
 
@@ -123,6 +140,42 @@ async def post_inline_comment(*, file: str, line: int, body: str) -> list[TextCo
         return [TextContent(type="text", text=f"Inline comment posted at {file}:{line} — {url}")]
     except Exception as e:
         return [TextContent(type="text", text=f"Error posting inline comment: {e}")]
+
+
+# ---- Registration ----
+#
+# Mirror autoswe_comment_server.py: mcp 2.x auto-registers both tools/list and
+# tools/call from @server.tool(), while mcp 1.x's low-level Server requires
+# explicit @server.list_tools() and @server.call_tool() handlers.
+if _MCP_V2:
+    _tool()(post_inline_comment)
+else:
+    @server.list_tools()
+    async def _list_tools() -> list:
+        from mcp.types import Tool
+
+        return [
+            Tool(
+                name="post_inline_comment",
+                description=(
+                    "Post an inline review comment on a specific file and line of the PR."
+                ),
+                inputSchema=_INLINE_COMMENT_SCHEMA,
+            )
+        ]
+
+    @server.call_tool()
+    async def _dispatch_call_tool(name: str, arguments: dict) -> list[TextContent]:
+        if name != "post_inline_comment":
+            return [TextContent(type="text", text=f"Unknown tool: {name}")]
+        line = arguments.get("line")
+        if isinstance(line, bool) or not isinstance(line, int):
+            return [TextContent(type="text", text="Error: 'line' must be an integer")]
+        return await post_inline_comment(
+            file=str(arguments.get("file", "")),
+            line=line,
+            body=str(arguments.get("body", "")),
+        )
 
 
 # ---- Entry point ----

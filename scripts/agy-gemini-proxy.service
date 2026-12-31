@@ -16,7 +16,7 @@ After=network-online.target
 
 [Service]
 ExecStart=%h/.venvs/agy-bridge/bin/python %h/.litellm-agy/gemini-openai-proxy.py
-Environment=AGY_PROXY_UPSTREAM=http://linux-server1:4000/v1
+Environment=AGY_PROXY_UPSTREAM=http://localhost:4000/v1
 EnvironmentFile=%h/.litellm-agy/proxy.env
 WorkingDirectory=%h/.litellm-agy
 Restart=always

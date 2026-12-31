@@ -1,5 +1,5 @@
 """Tests for autoswe.harness.backends.codex_pricing — cost estimation."""
-from autoswe.harness.backends.codex_pricing import estimate_cost
+from autoswe.harness.backends.codex_pricing import _PRICES, estimate_cost
 
 # ---------- Known model pricing ----------
 
@@ -22,7 +22,7 @@ def test_estimate_cost_gpt4o_basic():
 
 
 def test_estimate_cost_gpt5_basic():
-    """gpt-5: input=$120/M, cached=$12/M, output=$600/M."""
+    """gpt-5: input=$1.25/M, cached=$0.125/M, output=$10.00/M."""
     usage = [
         {
             "input_tokens": 100_000,
@@ -32,13 +32,13 @@ def test_estimate_cost_gpt5_basic():
         }
     ]
     cost = estimate_cost("gpt-5", usage)
-    # 100k * 120/1M + 10k * 600/1M = 12 + 6 = 18
+    # 100k * 1.25/1M + 10k * 10.00/1M = 0.125 + 0.10 = 0.225
     assert cost is not None
-    assert abs(cost - 18.0) < 0.0001
+    assert abs(cost - 0.225) < 0.0001
 
 
 def test_estimate_cost_gpt5_codex():
-    """gpt-5-codex: input=$1250/M, cached=$125/M, output=$12500/M."""
+    """gpt-5-codex: input=$1.25/M, cached=$0.125/M, output=$10.00/M."""
     usage = [
         {
             "input_tokens": 10_000,
@@ -48,9 +48,52 @@ def test_estimate_cost_gpt5_codex():
         }
     ]
     cost = estimate_cost("gpt-5-codex", usage)
-    # 10k * 1250/1M + 1k * 12500/1M = 12.5 + 12.5 = 25
+    # 10k * 1.25/1M + 1k * 10.00/1M = 0.0125 + 0.01 = 0.0225
     assert cost is not None
-    assert abs(cost - 25.0) < 0.0001
+    assert abs(cost - 0.0225) < 0.0001
+
+
+def test_estimate_cost_gpt5_nano():
+    """gpt-5-nano: input=$0.05/M, cached=$0.005/M, output=$0.40/M."""
+    usage = [
+        {
+            "input_tokens": 1_000_000,
+            "cached_input_tokens": 1_000_000,
+            "output_tokens": 1_000_000,
+        }
+    ]
+    cost = estimate_cost("gpt-5-nano", usage)
+    assert cost is not None
+    assert abs(cost - 0.455) < 0.0001
+
+
+def test_estimate_cost_o3():
+    """o3: input=$2.00/M, cached=$0.50/M, output=$8.00/M."""
+    usage = [
+        {
+            "input_tokens": 1_000_000,
+            "cached_input_tokens": 1_000_000,
+            "output_tokens": 1_000_000,
+        }
+    ]
+    cost = estimate_cost("o3", usage)
+    assert cost is not None
+    assert abs(cost - 10.50) < 0.0001
+
+
+def test_estimate_cost_o4_and_o4_mini():
+    """o4 (alias) and o4-mini: input=$1.10/M, cached=$0.275/M, output=$4.40/M."""
+    usage = [
+        {
+            "input_tokens": 1_000_000,
+            "cached_input_tokens": 1_000_000,
+            "output_tokens": 1_000_000,
+        }
+    ]
+    for model in ("o4", "o4-mini"):
+        cost = estimate_cost(model, usage)
+        assert cost is not None
+        assert abs(cost - 5.775) < 0.0001
 
 
 def test_estimate_cost_gpt55():
@@ -134,7 +177,7 @@ def test_estimate_cost_dated_gpt56_alias():
     assert cost is not None
     # gpt-5.6 (Sol) rates: 1M * 4.00/1M + 1M * 20.00/1M = 24.00
     assert abs(cost - 24.00) < 0.0001
-    # Must NOT resolve to the stale 'gpt-5' prefix (which would give 720.00)
+    # Must NOT resolve to the 'gpt-5' prefix (which would give 11.25)
 
 
 def test_estimate_cost_gpt54():
@@ -264,21 +307,20 @@ def test_estimate_cost_prefix_match():
     """Model variants (e.g. gpt-5-2025-08-07) match by prefix."""
     usage = [{"input_tokens": 1_000, "output_tokens": 100}]
     cost = estimate_cost("gpt-5-mini-2025-08-07", usage)
-    # Should match gpt-5-mini prefix
+    # Should match gpt-5-mini prefix: 1000 * 0.25/1M + 100 * 2.00/1M = 0.00045
     assert cost is not None
-    # 1000 * 25/1M + 100 * 125/1M = 0.025 + 0.0125 = 0.0375
-    assert abs(cost - 0.0375) < 0.0001
+    assert abs(cost - 0.00045) < 0.00001
 
 
 def test_estimate_cost_dated_gpt56_terra_matches_family():
     """Dated variant gpt-5.6-terra-2026-08-01 must match gpt-5.6-terra,
-    not the shorter stale 'gpt-5' prefix ($120/M)."""
+    not the shorter 'gpt-5' prefix ($1.25/M)."""
     usage = [{"input_tokens": 1_000_000, "output_tokens": 1_000_000}]
     cost = estimate_cost("gpt-5.6-terra-2026-08-01", usage)
     assert cost is not None
     # gpt-5.6-terra rates: 1M * 2.00/1M + 1M * 12.00/1M = 14.00
     assert abs(cost - 14.00) < 0.0001
-    # Must NOT resolve to the stale 'gpt-5' prefix (which would give 720.00)
+    # Must NOT resolve to the 'gpt-5' prefix (which would give 11.25)
 
 
 def test_estimate_cost_dated_gpt54_mini_matches_family():
@@ -299,3 +341,14 @@ def test_estimate_cost_rounding():
     assert cost is not None
     # Check it doesn't have floating-point artifacts beyond 6 places
     assert cost == round(cost, 6)
+
+
+def test_price_table_sanity_bounds():
+    """Guard against 100x/1000x decimal-point mistakes in _PRICES (USD/1M tokens)."""
+    for model, rates in _PRICES.items():
+        for field in ("input", "cached_input", "output"):
+            price = rates[field]
+            assert 0 < price < 100.0, f"{model}.{field} out of sensible range: {price}"
+        assert rates["cached_input"] <= rates["input"] <= rates["output"], (
+            f"{model} violates cached_input <= input <= output: {rates}"
+        )

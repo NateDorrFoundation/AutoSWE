@@ -23,7 +23,14 @@ from autoswe.harness.review_base import resolve_review_diff_base
 from autoswe.harness.runner import HandlerResult
 from autoswe.harness.schemas import REVIEW_SCHEMA, output_format_for
 from autoswe.providers.factory import get_tracker
-from autoswe.vcs.worktree import create_worktree, ensure_worktree_unchanged, worktree_path
+from autoswe.vcs.worktree import (
+    create_worktree,
+    ensure_worktree_unchanged,
+    get_git_head,
+    worktree_path,
+)
+
+_get_git_head = get_git_head
 
 dbg = get_debug_logger()
 
@@ -301,12 +308,3 @@ def _run_git(wt: Path, args: list[str]) -> str:
     return result.stdout.strip()
 
 
-def _get_git_head(wt: Path) -> str | None:
-    """Return git HEAD SHA of the worktree, or None on error."""
-    result = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "HEAD"],
-        capture_output=True, text=True, timeout=10, **GIT_TEXT_ARGS,
-    )
-    if result.returncode == 0:
-        return result.stdout.strip()
-    return None

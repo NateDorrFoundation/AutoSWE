@@ -76,10 +76,21 @@ def _tag(body: str) -> str:
 
 # ---- Env ----
 
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 PROVIDER = os.environ.get("AUTOSWE_PROVIDER", "github").lower()
 OWNER = os.environ.get("AUTOSWE_OWNER", "")
 REPO = os.environ.get("AUTOSWE_REPO", "")
-ISSUE_NUMBER = int(os.environ.get("AUTOSWE_ISSUE_NUMBER", "0"))
+ISSUE_NUMBER = _env_int("AUTOSWE_ISSUE_NUMBER", 0)
 TOKEN = os.environ.get("AUTOSWE_TOKEN", "")
 COMMENT_ID = os.environ.get("AUTOSWE_COMMENT_ID", "")
 SUPPRESS_POSTING = os.environ.get("AUTOSWE_SUPPRESS_POSTING", "0") == "1"
@@ -215,10 +226,8 @@ _TOOLS: dict[str, tuple[Callable[..., Awaitable[list[TextContent]]], str]] = {
 # So on 1.x we register one dispatching tools/call handler (routed via _TOOLS)
 # plus a hand-rolled tools/list, instead of three colliding decorators.
 if _MCP_V2:
-    for _name in _TOOLS:
-        @_tool()
-        async def _v2_tool(name=_name, *, body: str) -> list[TextContent]:
-            return await _TOOLS[name][0](body)
+    for _handler, _ in _TOOLS.values():
+        _tool()(_handler)
 else:
     @server.list_tools()
     async def _list_tools() -> list:

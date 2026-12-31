@@ -357,8 +357,11 @@ def test_mode_tools_map_read_only_recipes():
 
 
 def test_max_stream_bytes_bound():
-    """The stdout/stderr bound is 16 MB (mirrors codex.py)."""
-    assert _MAX_STREAM_BYTES == 16 * 1024 * 1024
+    """Decoupled stream bounds match the locked 16/16/2/64 MiB policy."""
+    assert _MAX_STREAM_BYTES == 64 * 1024 * 1024
+    assert _pi_mod._MAX_LINE_BYTES == 16 * 1024 * 1024
+    assert _pi_mod._MAX_STDERR_BYTES == 16 * 1024 * 1024
+    assert _pi_mod._MAX_DELTA_CHARS == 2 * 1024 * 1024
 
 
 def test_tools_windows_read_only_no_powershell(monkeypatch):
@@ -537,8 +540,10 @@ def test_argv_approve_off_via_profile():
 
 
 def test_argv_api_key():
+    """api_key is never emitted on argv (injected via provider env var instead)."""
     cmd = _argv(harness_cfg={"api_key": "sk-test"})
-    assert cmd[cmd.index("--api-key") + 1] == "sk-test"
+    assert "--api-key" not in cmd
+    assert "sk-test" not in cmd
 
 
 def test_argv_no_api_key_when_unset():
@@ -1625,7 +1630,7 @@ def test_pi_spawn_passes_stream_reader_limit():
     assert mock_exec.call_count == 1
     # limit is a kwarg to create_subprocess_exec, so it lands in call_args.kwargs
     # (not in the *cmd spread positional args).
-    assert mock_exec.call_args.kwargs.get("limit") == _MAX_STREAM_BYTES + 1
+    assert mock_exec.call_args.kwargs.get("limit") == _pi_mod._MAX_LINE_BYTES + 1
 
 
 def test_pi_large_unicode_json_line_parses_successfully():
@@ -1945,8 +1950,9 @@ def test_run_env_profile_env_and_overrides_precedence(monkeypatch):
     assert env["ONLY_PROFILE"] == "p"
 
 
-def test_run_api_key_not_injected_as_env(monkeypatch):
-    """The api key is passed via --api-key flag, not guessed as a provider env var."""
+def test_run_api_key_injected_as_env_not_argv(monkeypatch):
+    """The api key is injected via the provider env var, never --api-key on argv."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     proc = _mock_process(stdout=_jsonl(
         {"type": "session", "id": "s", "version": 3},
         {"type": "message_end",
@@ -1963,10 +1969,87 @@ def test_run_api_key_not_injected_as_env(monkeypatch):
 
     mock_exec = asyncio.run(_run())
     argv = mock_exec.call_args[0]
-    assert "sk-secret" in argv  # the --api-key flag carries it
+    assert "--api-key" not in argv
+    assert "sk-secret" not in argv
     env = mock_exec.call_args[1]["env"]
-    # It must NOT be injected under a guessed provider env var name.
-    assert env.get("ANTHROPIC_API_KEY") != "sk-secret"
+    assert env["ANTHROPIC_API_KEY"] == "sk-secret"
+
+
+def test_run_api_key_explicit_provider_overrides_model_prefix(monkeypatch):
+    """An explicit profile 'provider' selects the env var over the model prefix."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    proc = _mock_process(stdout=_jsonl(
+        {"type": "session", "id": "s", "version": 3},
+        {"type": "message_end",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+    ), returncode=0)
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": {
+            "backend": "pi", "model": MODEL, "provider": "openai", "api_key": "sk-openai"}})
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await PiBackend().run(spec)
+        return mock_exec
+
+    mock_exec = asyncio.run(_run())
+    argv = mock_exec.call_args[0]
+    assert "--api-key" not in argv
+    assert "sk-openai" not in argv
+    env = mock_exec.call_args[1]["env"]
+    assert env["OPENAI_API_KEY"] == "sk-openai"
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_run_api_key_precedence_env_and_overrides(monkeypatch):
+    """Precedence: profile 'env' overrides 'api_key'; spec.env_overrides wins overall."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-os")
+    proc = _mock_process(stdout=_jsonl(
+        {"type": "session", "id": "s", "version": 3},
+        {"type": "message_end",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+    ), returncode=0)
+
+    async def _run_case(harness_cfg, env_overrides=None):
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": harness_cfg}, env_overrides=env_overrides or {})
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"]["ANTHROPIC_API_KEY"]
+
+    # profile env beats api_key field
+    assert asyncio.run(_run_case({
+        "backend": "pi", "model": MODEL,
+        "api_key": "sk-field",
+        "env": {"ANTHROPIC_API_KEY": "sk-profile-env"},
+    })) == "sk-profile-env"
+
+    # spec.env_overrides beats profile env
+    assert asyncio.run(_run_case({
+        "backend": "pi", "model": MODEL,
+        "api_key": "sk-field",
+        "env": {"ANTHROPIC_API_KEY": "sk-profile-env"},
+    }, env_overrides={"ANTHROPIC_API_KEY": "sk-override"})) == "sk-override"
+
+
+def test_run_api_key_unknown_provider_raises():
+    """Unknown/custom provider with api_key raises ValueError instead of passing --api-key."""
+    spec = _spec(state={"_harness_cfg": {
+        "backend": "pi", "model": "custom/model", "provider": "my-custom-gw", "api_key": "sk-custom"}})
+    with pytest.raises(ValueError, match="--api-key"):
+        asyncio.run(PiBackend().run(spec))
+
+
+def test_run_api_key_missing_provider_and_no_prefix_raises():
+    """Missing provider and model without '/' with api_key raises ValueError."""
+    spec = _spec(
+        model="claude-sonnet-4-5",
+        state={"_harness_cfg": {
+            "backend": "pi", "model": "claude-sonnet-4-5", "api_key": "sk-secret"}},
+    )
+    with pytest.raises(ValueError, match="--api-key"):
+        asyncio.run(PiBackend().run(spec))
 
 
 # ---------- Phase 1: agent-dir mcp.json + comment-server env routing ----------
@@ -2009,6 +2092,87 @@ def test_pi_mcp_comment_env_routed_into_subprocess_env():
     assert env["AUTOSWE_PROVIDER"] == "github"
     assert env["AUTOSWE_TOKEN"] == "ghp_tok"
     assert env["AUTOSWE_SUPPRESS_POSTING"] == "1"
+
+
+def test_pi_stderr_redacts_autoswe_token():
+    """AUTOSWE_TOKEN from autoswe_comment env is redacted from logged stderr
+    on non-zero exit while still delivered in the subprocess env."""
+    secret = "custom-nonpattern-autoswe-token-12345"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"fatal: failed with token {secret}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _mcp_spec(comment_env={
+            "AUTOSWE_COMMENT_ID": "999",
+            "AUTOSWE_PROVIDER": "github",
+            "AUTOSWE_TOKEN": secret,
+        })
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"], mock_log.call_args_list
+
+    env, log_calls = asyncio.run(_run())
+    assert env["AUTOSWE_TOKEN"] == secret
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_pi_stderr_redacts_env_sourced_api_key():
+    """An env-sourced provider API key (via env_overrides) is redacted from
+    logged stderr on non-zero exit."""
+    secret = "env-override-provider-key-987654321"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"error: unauthorized key {secret}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(
+            state={"_harness_cfg": {"backend": "pi", "model": MODEL}},
+            env_overrides={"ANTHROPIC_API_KEY": secret},
+        )
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"], mock_log.call_args_list
+
+    env, log_calls = asyncio.run(_run())
+    assert env["ANTHROPIC_API_KEY"] == secret
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_pi_stderr_redacts_mask_sensitive_patterns():
+    """Patterns caught by mask_sensitive (e.g. ghp_...) are redacted from
+    logged stderr on non-zero exit as defense-in-depth."""
+    token = "ghp_1234567890abcdefghijklmnop"
+    proc = _mock_process(
+        stdout="",
+        stderr=f"remote rejected credential {token}\n",
+        returncode=1,
+    )
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": {"backend": "pi", "model": MODEL}})
+        with patch("asyncio.create_subprocess_exec", mock_exec), \
+                patch("autoswe.harness.backends.pi.log") as mock_log:
+            await PiBackend().run(spec)
+        return mock_log.call_args_list
+
+    log_calls = asyncio.run(_run())
+    logged = "\n".join(str(c.args[0]) for c in log_calls if c.args)
+    assert token not in logged
+    assert "***REDACTED***" in logged
 
 
 def test_pi_mcp_no_comment_server_no_env_route(monkeypatch):
@@ -2496,7 +2660,7 @@ def test_stdout_overflow_logs_stream_stats_summary():
 
 
 def test_bound_tool_results_extension_behavior():
-    """Direct Node check of bound_tool_results.ts for passthrough and UTF-8 capping."""
+    """Direct Node check of bound_tool_results.ts for passthrough, UTF-8 capping, and images."""
     import shutil
     import subprocess
 
@@ -2525,6 +2689,11 @@ def test_bound_tool_results_extension_behavior():
         "assert.equal('isError' in patched, false);"
         "assert.equal('usage' in patched, false);"
         "assert.equal(big.content[0].text, bigText);"
+        "const bigImg = { content: [{ type: 'image', mimeType: 'image/png', data: 'A'.repeat(40000) }] };"
+        "const imgPatched = mod.boundToolResultEvent(bigImg, 32768);"
+        "assert.ok(imgPatched && Array.isArray(imgPatched.content));"
+        "assert.equal(imgPatched.content[0].type, 'text');"
+        "assert.ok(imgPatched.content[0].text.includes('image (image/png) omitted'));"
     )
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],
@@ -2534,3 +2703,168 @@ def test_bound_tool_results_extension_behavior():
         check=False,
     )
     assert proc.returncode == 0, f"node failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_pi_stream_over_16mb_succeeds_with_verdict():
+    """Streams >16 MiB of message_update deltas finish ok=True with intact verdict."""
+    pad_delta = json.dumps({
+        "type": "message_update",
+        "usage": {"cost": {"total": 0.42}},
+        "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "t" * 512},
+    }) + "\n"
+    text_delta = json.dumps({
+        "type": "message_update",
+        "usage": {"cost": {"total": 0.43}},
+        "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "draft"},
+    }) + "\n"
+    # Enough lines to exceed 16 MiB (legacy cap) while staying well under 64 MiB.
+    num_pad = (17 * 1024 * 1024) // len(pad_delta) + 1
+    end_lines = _jsonl(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "## Verdict\nAPPROVE"}],
+                "usage": {"cost": {"total": 0.50}},
+            },
+        },
+        {"type": "turn_end"},
+        {"type": "agent_end"},
+    )
+    # Build a lazy async reader so the test doesn't allocate a huge string copy.
+    class _LazyStdout:
+        def __init__(self):
+            self._lines_left = num_pad
+            self._sent_text = False
+            self._tail = end_lines.encode("utf-8").splitlines(keepends=True)
+            self._tail_idx = 0
+            self._pad_bytes = pad_delta.encode("utf-8")
+            self._text_bytes = text_delta.encode("utf-8")
+
+        async def readline(self):
+            if self._lines_left > 0:
+                self._lines_left -= 1
+                return self._pad_bytes
+            if not self._sent_text:
+                self._sent_text = True
+                return self._text_bytes
+            if self._tail_idx < len(self._tail):
+                line = self._tail[self._tail_idx]
+                self._tail_idx += 1
+                return line
+            return b""
+
+        async def read(self, _n=-1):
+            return b""
+
+    proc = _mock_process(stdout="", returncode=0)
+    proc.stdout = _LazyStdout()
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is True
+    assert result.subtype == "success"
+    assert "## Verdict\nAPPROVE" in result.text
+    assert result.cost_usd == pytest.approx(0.50)
+
+
+def test_pi_overflow_telemetry_reports_message_update_subtype():
+    """Overflow telemetry breaks out message_update.<sub_type> without leaking payload."""
+    secret = "TOP_SECRET_PAYLOAD_SHOULD_NOT_APPEAR"
+    line = json.dumps({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "thinking_delta", "delta": secret * 20},
+    }) + "\n"
+    proc = _mock_process(stdout=line, returncode=0)
+    logged: list[str] = []
+
+    async def _run():
+        with patch.object(_pi_mod, "_MAX_STREAM_BYTES", 256):
+            with patch.object(_pi_mod, "log", side_effect=logged.append):
+                with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+                    return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is False
+    assert result.subtype == "error"
+    overflow_lines = [m for m in logged if "stdout exceeded" in m]
+    assert len(overflow_lines) == 1
+    assert "message_update.thinking_delta" in overflow_lines[0]
+    assert "(1L)" in overflow_lines[0]
+    assert secret not in overflow_lines[0]
+
+
+def test_pi_delta_fallback_capped_at_max_delta_chars(monkeypatch):
+    """Retained fallback text deltas stay bounded at _MAX_DELTA_CHARS."""
+    monkeypatch.setattr(_pi_mod, "_MAX_DELTA_CHARS", 100)
+    acc = _pi_mod._PiAccumulator()
+    for _ in range(5):
+        _pi_mod._parse_line(
+            json.dumps({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "x" * 40},
+            }),
+            acc=acc,
+            callback=None,
+        )
+    retained = "".join(acc._delta_by_index[0])
+    assert len(retained) == 100
+    assert acc._delta_chars == 100
+
+
+def test_pi_rc0_extension_error_logged_with_redaction():
+    """Extension error on stderr with rc=0 still logs a redacted [WARN][PI] line."""
+    stream = _jsonl(
+        {"type": "session", "id": "pi-ext", "version": 3},
+        {"type": "agent_end"},
+    )
+    proc = _mock_process(
+        stdout=stream,
+        stderr="Extension error (bound_tool_results.ts): boom token=sk-secret12345678901234567890",
+        returncode=0,
+    )
+    logged: list[str] = []
+
+    async def _run():
+        with patch.object(_pi_mod, "log", side_effect=logged.append):
+            with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+                return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is True
+    warn_lines = [m for m in logged if "[WARN][PI] extension error" in m]
+    assert len(warn_lines) == 1
+    assert "bound_tool_results.ts" in warn_lines[0]
+    assert "sk-secret12345678901234567890" not in warn_lines[0]
+
+
+def test_pi_cancelled_error_kills_and_reaps_process_tree():
+    """CancelledError kills the process tree and waits before re-raising."""
+    proc = _mock_process(stdout="", returncode=0)
+    wait_mock = AsyncMock(return_value=-15)
+    proc.wait = wait_mock
+    kill_tree_mock = AsyncMock()
+
+    async def _slow_readline():
+        await asyncio.sleep(10)
+        return b""
+
+    proc.stdout.readline = _slow_readline
+
+    async def _run():
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch.object(_pi_mod, "kill_tree", kill_tree_mock),
+        ):
+            task = asyncio.create_task(PiBackend().run(_spec()))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+    kill_tree_mock.assert_awaited_once_with(proc)
+    wait_mock.assert_awaited()

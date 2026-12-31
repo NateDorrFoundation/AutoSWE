@@ -29,12 +29,12 @@ from autoswe.core.logging_utils import get_debug_logger, init_issue_logger, log,
 from autoswe.core.queue_store import load_queue, save_queue
 from autoswe.core.slug import make_slug, slug_to_filename
 from autoswe.orch.decide import decide
-from autoswe.orch.emit import emit
-from autoswe.orch.run import DispatchResult, run
+from autoswe.orch.emit import emit, parse_done_summary
+from autoswe.orch.run import PURE_ACTION_KINDS, DispatchResult, run
 from autoswe.orch.types import ApiState, TaskState, World
 from autoswe.providers.adapter import apply_effect, read_api, read_ci
 from autoswe.providers.factory import build_repo_cfg, get_tracker, get_vcs
-from autoswe.tracking.comments import record_bot_comment_id
+from autoswe.tracking.comments import BOT_MARKER, _is_autoswe_bot_comment, record_bot_comment_id
 from autoswe.tracking.labels import (
     COMPLETED_STATUSES,
     RUNNING_STATUSES,
@@ -51,8 +51,6 @@ from autoswe.tracking.progress import ProgressComment
 _MIRROR_STATUSES = TERMINAL_STATUSES | {"planned", "waiting"} | SHIPPING_BLOCKING_STATUSES
 
 dbg = get_debug_logger()
-
-AUTOSWE_BOT_FOOTER = "\n<!-- autoswe-bot -->"
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +170,7 @@ def _build_welcome_comment(slash_cmd: str, guidance: str, slug: str, bot_name: s
     """Build welcome comment for a newly discovered issue."""
     guidance_suffix = f" with {guidance}" if guidance else ""
     if WELCOME_FILE.exists():
-        template = WELCOME_FILE.read_text()
+        template = WELCOME_FILE.read_text(encoding="utf-8")
     else:
         template = (
             "autoSWE picked up this issue (`{{SLUG}}`).\n\n"
@@ -204,8 +202,8 @@ def _build_welcome_comment(slash_cmd: str, guidance: str, slug: str, bot_name: s
         .replace("{{SLASH_COMMAND}}", slash_cmd or "")
         .replace("{{GUIDANCE_SUFFIX}}", guidance_suffix)
     )
-    if "<!-- autoswe-bot -->" not in comment:
-        comment = comment + AUTOSWE_BOT_FOOTER
+    if BOT_MARKER not in comment:
+        comment = comment + f"\n{BOT_MARKER}"
     return comment
 
 
@@ -219,16 +217,54 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         import ctypes  # deferred import: Windows-only; kept local so this module imports cleanly on POSIX
+        import ctypes.wintypes
         handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if handle:
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
             ctypes.windll.kernel32.CloseHandle(handle)
-            return True
-        return False
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
     except (ProcessLookupError, OSError):
         return False
+
+
+def _acquire_pid_lock(pid_path, slug: str) -> bool:
+    """Atomically create *pid_path* using exclusive creation.
+
+    Returns True if this process now owns the PID lock, False if another live
+    process already holds it (or won the race to create it).
+    """
+    pid_bytes = str(os.getpid()).encode("ascii")
+    for attempt in range(2):
+        try:
+            fd = os.open(pid_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if attempt == 0 and not _is_task_running(slug):
+                # Stale/corrupt PID file was cleaned up by _is_task_running; retry once.
+                continue
+            return False
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(pid_bytes)
+        return True
+    return False
+
+
+def _read_pid_or_clean(pid_path) -> int | None:
+    """Read an integer PID from *pid_path*, unlinking corrupt/unreadable files."""
+    try:
+        return int(pid_path.read_text().strip())
+    except (ValueError, FileNotFoundError, OSError):
+        pid_path.unlink(missing_ok=True)
+        return None
 
 
 def _is_task_running(slug: str) -> bool:
@@ -236,17 +272,14 @@ def _is_task_running(slug: str) -> bool:
     pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
     if not pid_path.exists():
         return False
-    try:
-        pid = int(pid_path.read_text().strip())
-        if _is_pid_alive(pid):
-            return True
-        # Stale PID — clean up
-        pid_path.unlink(missing_ok=True)
+    pid = _read_pid_or_clean(pid_path)
+    if pid is None:
         return False
-    except (ValueError, FileNotFoundError, OSError):
-        # Corrupt or gone — clean up
-        pid_path.unlink(missing_ok=True)
-        return False
+    if _is_pid_alive(pid):
+        return True
+    # Stale PID — clean up
+    pid_path.unlink(missing_ok=True)
+    return False
 
 
 def _repo_stem_prefix(owner: str, repo: str, provider: str) -> str:
@@ -271,15 +304,13 @@ def _is_repo_locked(owner: str, repo: str, provider: str) -> str | None:
     stem_prefix = _repo_stem_prefix(owner, repo, provider)
     for pid_path in RUNNING_DIR.iterdir():
         if pid_path.name.endswith(".pid") and pid_path.stem.startswith(stem_prefix):
-            try:
-                pid = int(pid_path.read_text().strip())
-                if _is_pid_alive(pid):
-                    return pid_path.stem
-                # Dead PID — clean up
-                pid_path.unlink(missing_ok=True)
-            except (ValueError, FileNotFoundError, OSError):
-                # Corrupt/gone — clean up
-                pid_path.unlink(missing_ok=True)
+            pid = _read_pid_or_clean(pid_path)
+            if pid is None:
+                continue
+            if _is_pid_alive(pid):
+                return pid_path.stem
+            # Dead PID — clean up
+            pid_path.unlink(missing_ok=True)
     return None
 
 
@@ -369,11 +400,14 @@ def _dispatch_task(
     RUNNING_DIR.mkdir(parents=True, exist_ok=True)
     pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
     try:
-        pid_path.write_text(str(os.getpid()))
-        log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
+        acquired = _acquire_pid_lock(pid_path, slug)
     except OSError as e:
         log(f"[ERROR] Failed to create PID file: {e}")
         return
+    if not acquired:
+        log(f"[DISPATCH] {slug} already locked/running, skipping")
+        return
+    log(f"[DISPATCH] Locked repo {owner}/{repo} (PID {os.getpid()})")
 
     issue_handler = None
     # Per-task attachment temp dir (issue #290): ingested at task setup below
@@ -407,30 +441,37 @@ def _dispatch_task(
             task_entry["first_dispatched_at"] = now_iso
 
         # --- Progress comment ---
+        is_pure = action.kind in PURE_ACTION_KINDS
         minimal = bool(cfg.get("MINIMAL_POSTING"))
-        progress = ProgressComment(tracker, repo_cfg, issue_num, minimal=minimal)
+        progress = ProgressComment(tracker, repo_cfg, issue_num, minimal=minimal, task=task_entry)
 
-        # On a /retry after a crashed run, re-use the sticky comment from the
-        # failed attempt rather than posting a fresh one. progress_comment_id
-        # survives in the queue only when the prior dispatch raised (a clean
-        # finalize clears it), so its presence together with an "error" status
-        # is the retry signal. See docs/autoswe/handlers.md.
-        prior_comment_id = task_entry.get("progress_comment_id")
-        if world.task.status == "error" and prior_comment_id:
-            progress.adopt(prior_comment_id, f"Retrying `{action.kind}`&hellip;")
-        elif action.user_reply_text is not None:
-            progress.create(f"Resuming `{action.kind}` session&hellip;")
-        else:
-            progress.create(f"Dispatching `{action.kind}`&hellip;")
+        if not is_pure:
+            # On a /retry after a crashed run, re-use the sticky comment from the
+            # failed attempt rather than posting a fresh one. progress_comment_id
+            # survives in the queue only when the prior dispatch raised (a clean
+            # finalize clears it), so its presence together with an "error" status
+            # is the retry signal. See docs/autoswe/handlers.md.
+            prior_comment_id = task_entry.get("progress_comment_id")
+            if world.task.status == "error" and prior_comment_id:
+                progress.adopt(prior_comment_id, f"Retrying `{action.kind}`&hellip;")
+            elif action.user_reply_text is not None:
+                progress.create(f"Resuming `{action.kind}` session&hellip;")
+            else:
+                progress.create(f"Dispatching `{action.kind}`&hellip;")
 
-        if progress.comment_id:
-            task_entry["_comment_id"] = progress.comment_id
-            task_entry["progress_comment_id"] = progress.comment_id
-            task_entry["_minimal_posting"] = minimal
-            # Record the progress comment ID immediately (issue #236): a
-            # dispatch can crash before the emit-time bookkeeping, and an
-            # untracked progress comment must never read back as a user reply.
-            record_bot_comment_id(task_entry, progress.comment_id)
+            if progress.comment_id:
+                task_entry["_comment_id"] = progress.comment_id
+                task_entry["progress_comment_id"] = progress.comment_id
+                task_entry["_minimal_posting"] = minimal
+                # Record the progress comment ID immediately (issue #236): a
+                # dispatch can crash before the emit-time bookkeeping, and an
+                # untracked progress comment must never read back as a user reply.
+                record_bot_comment_id(task_entry, progress.comment_id)
+
+        # Persist in-flight dispatch state before the potentially long run()
+        # so autoswe_status, first_dispatched_at, progress_comment_id, and
+        # bot_comment_ids survive SIGKILL/OOM/crash mid-run.
+        save_queue(queue)
 
         if action.kind in ("plan", "fix", "review", "retry"):
             attachment_set = _ingest_task_attachments(
@@ -455,7 +496,7 @@ def _dispatch_task(
         # post_comment effects from emit() are used to finalize the sticky
         # progress comment in-place (not posted as a separate comment).
         for effect in effects:
-            if effect.kind == "post_comment":
+            if effect.kind == "post_comment" and progress.comment_id is not None:
                 progress.finalize(effect.body or "")
                 log("[DISPATCH] Finalized sticky progress comment")
             else:
@@ -528,10 +569,7 @@ def _finalize_handler(
     try:
         commit_sha = None
         if done_content.startswith("DONE_SUMMARY\t"):
-            rest = done_content[len("DONE_SUMMARY\t"):]
-            tab_idx = rest.rfind("\t")
-            if tab_idx >= 0:
-                commit_sha = rest[tab_idx + 1:].strip()
+            _, commit_sha = parse_done_summary(done_content)
         result_data = {
             "command": action.kind,
             "status": new_status,
@@ -669,6 +707,8 @@ def _post_pending_welcomes(
 
             slash_result = None
             for comment in sorted(comments, key=lambda c: c.created_at, reverse=True):
+                if _is_autoswe_bot_comment(comment):
+                    continue
                 slash_result = parse_slash_command(comment.body, bot_name=bot_name)
                 if slash_result:
                     break
@@ -718,10 +758,8 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
         if not pid_path.exists():
             continue
 
-        try:
-            pid = int(pid_path.read_text().strip())
-        except (ValueError, OSError):
-            pid_path.unlink(missing_ok=True)
+        pid = _read_pid_or_clean(pid_path)
+        if pid is None:
             continue
 
         if _is_pid_alive(pid):
@@ -800,7 +838,7 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
             token = os.environ.get("PAT", "") or repo_cfg.get("pat", "")
             ensure_clone(owner, repo, token, cfg, base_branch=base_branch, provider=provider)
             msg = f"autoswe: recovered orphaned changes from interrupted run (issue #{issue_num})"
-            commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg)
+            commit_and_push(wt, owner, repo, issue_num, msg, base_branch, provider, cfg=cfg, token=token)
             log(f"[RECOVER] {slug}: committed and pushed orphaned changes")
         except Exception as e:
             dbg.error("recover: commit_and_push failed for %s: %s", slug, e, exc_info=True)
@@ -815,7 +853,7 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
                 issue_num,
                 f"**autoSWE recovery**: found orphaned changes from an interrupted run "
                 f"— committed and pushed them to `{branch}`."
-                f"{AUTOSWE_BOT_FOOTER}",
+                f"\n{BOT_MARKER}",
             )
             # Record the ID so the recovery comment is never mistaken for a user
             # reply (same rationale as the dispatch-error path, issue #236).
@@ -1286,6 +1324,7 @@ def _single_poll(cfg: dict, *, run_actions: bool = True, repo_filter: str | None
                 purged = purge_gone_branches(
                     owner, repo, cfg, provider=provider,
                     skip_issue_numbers=in_flight,
+                    token=repo_cfg.get("pat", "") or repo_cfg.get("token", ""),
                 )
                 if purged:
                     log(

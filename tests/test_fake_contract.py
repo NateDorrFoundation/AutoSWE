@@ -390,7 +390,7 @@ class TestPatchUnpatchConsistency:
         azure_fake.unpatch(module, original)
 
     def test_github_fake_restores_original(self, github_fake):
-        import autoswe.tracking.api as api_mod
+        import autoswe.providers.github.api as api_mod
         original = api_mod._gh_request
         module, orig = github_fake.patch()
         assert api_mod._gh_request is not original

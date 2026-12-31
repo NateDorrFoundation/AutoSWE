@@ -1,6 +1,6 @@
 """Guard: the installed claude-agent-sdk must not fall below the pinned floor.
 
-``requirements.txt`` declares ``claude-agent-sdk>=0.2.137``. This test makes a
+``requirements.txt`` declares ``claude-agent-sdk>=0.2.203``. This test makes a
 regressed/old install fail with an actionable message instead of surfacing later as
 an opaque SDK error deep in a dispatch. It is offline (no network, no fake) and
 skips — rather than fails — when the SDK is not installed, so Codex-only or no-SDK
@@ -20,7 +20,7 @@ import re
 import pytest
 
 # Keep in lockstep with the pin in requirements.txt.
-MIN_SDK_VERSION = "0.2.137"
+MIN_SDK_VERSION = "0.2.203"
 _DISTRIBUTION_NAME = "claude-agent-sdk"
 
 
@@ -63,3 +63,17 @@ def test_sdk_meets_pinned_floor():
         f"{MIN_SDK_VERSION} (see requirements.txt). "
         f"Run: pip install -U '{_DISTRIBUTION_NAME}>={MIN_SDK_VERSION}'"
     )
+
+
+def test_min_sdk_version_matches_requirements_txt():
+    """MIN_SDK_VERSION must stay in lockstep with requirements.txt."""
+    from pathlib import Path
+
+    req_path = Path(__file__).resolve().parent.parent / "requirements.txt"
+    match = re.search(
+        rf"^{re.escape(_DISTRIBUTION_NAME)}\s*>=\s*([0-9]+(?:\.[0-9]+)*)",
+        req_path.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert match is not None, f"Could not find {_DISTRIBUTION_NAME}>=... in {req_path}"
+    assert match.group(1) == MIN_SDK_VERSION

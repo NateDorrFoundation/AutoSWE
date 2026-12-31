@@ -2,9 +2,10 @@ import contextlib
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.providers.base import PRResult
 from autoswe.providers.factory import get_tracker, get_vcs
+from autoswe.tracking.comments import BOT_MARKER
 from autoswe.vcs import worktree as worktree_mod
 from autoswe.vcs.linkage import ensure_links
 from autoswe.vcs.pr_gate import preflight_pr
@@ -13,8 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 dbg = get_debug_logger()
-
-AUTOSWE_BOT_FOOTER = "\n<!-- autoswe-bot -->"
 
 
 def _pr_number_from_url(pr_url: str) -> int | None:
@@ -40,20 +39,76 @@ def _record_pr(task: dict, pr_url: str, number: int | None) -> None:
     task["pr_url"] = pr_url
 
 
-def _pr_display(pr_url: str, number: int | None, provider: str) -> str:
+def build_pr_body(
+    issue_num: int,
+    issue_body: str = "",
+    fix_summary: str = "",
+) -> str:
+    """Build the standard PR body from issue metadata and fix summary."""
+    body_parts = [f"Fixes #{issue_num}"]
+    if issue_body:
+        body_parts.append(f"**Issue:**\n\n{issue_body}")
+    if fix_summary:
+        body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
+    body_parts.append("\nOpened by autoSWE.")
+    return "\n\n".join(body_parts)
+
+
+def resolve_pr_base_branch(
+    wt,
+    base_branch: str,
+    *,
+    owner: str,
+    repo: str,
+    token: str,
+    provider: str,
+) -> tuple[str, str]:
+    """Resolve the PR base branch, falling back to repo default when missing (issue #260).
+
+    Best-effort: when the worktree is missing or the remote check fails,
+    returns ``(base_branch, "")`` so the provider's own error surfaces.
+    """
+    try:
+        if (
+            wt is not None
+            and wt.exists()
+            and not worktree_mod.remote_branch_exists_on(
+                wt, base_branch, owner=owner, repo=repo, token=token, provider=provider,
+            )
+        ):
+            actual_default = worktree_mod.remote_default_branch(
+                wt, owner=owner, repo=repo, token=token, provider=provider,
+            )
+            if actual_default and actual_default != base_branch:
+                log(f"[SHIP] base branch '{base_branch}' missing on origin — "
+                    f"targeting repo default '{actual_default}' (issue #260)")
+                return (
+                    actual_default,
+                    f" (base fell back to repo default {actual_default})",
+                )
+    except Exception as e:  # Guard is best-effort; never block the PR on it
+        dbg.debug("SHIP: base-branch existence check failed: %s", e)
+    return base_branch, ""
+
+
+def _pr_display(
+    pr_url: str,
+    number: int | None,
+    provider: str = "github",
+    *,
+    vcs=None,
+) -> str:
     """Return the PR reference to embed in a posted comment.
 
-    Azure DevOps short-links work-item and pull-request references in comments
-    the way GitLab does merge requests: ``#N`` resolves to work item *N* and
-    ``!N`` to pull request *N*. Posting a bare ``!N`` is far more readable than
-    the 200-char web URL, so on the Azure provider we emit that when we know
-    the PR number. Every other provider (GitHub) keeps the full clickable URL,
-    since there ``#N`` refers to an *issue*, not a PR, and the URL is the only
-    unambiguous reference.
-
-    ``number`` is preferred over parsing ``pr_url`` (which some backends leave
-    empty); we fall back to the URL when the number is unknown.
+    Delegates to ``vcs.format_pr_ref`` when a VCS provider instance is supplied.
+    Falls back to the provider-name check for direct callers without ``vcs``.
     """
+    if vcs is not None:
+        fmt = getattr(vcs, "format_pr_ref", None)
+        if callable(fmt):
+            formatted = fmt(pr_url, number)
+            if isinstance(formatted, str):
+                return formatted
     if provider == "azure":
         if number is not None:
             return f"!{number}"
@@ -157,29 +212,22 @@ def open_pr(
     # actual default branch; when it can't (no worktree, no network), proceed
     # as before so the provider's own error surfaces.
     base_fallback_note = ""
-    try:
-        wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
-        if target_branch is None and wt.exists() and not worktree_mod.remote_branch_exists_on(wt, base_branch):
-            actual_default = worktree_mod.remote_default_branch(wt)
-            if actual_default and actual_default != base_branch:
-                log(f"[SHIP] base branch '{base_branch}' missing on origin — "
-                    f"targeting repo default '{actual_default}' (issue #260)")
-                base_fallback_note = (f" (base fell back to repo default "
-                                      f"{actual_default})")
-                base_branch = actual_default
-    except Exception as e:  # Guard is best-effort; never block the PR on it
-        dbg.debug("SHIP: base-branch existence check failed: %s", e)
+    if target_branch is None:
+        try:
+            wt = worktree_mod.worktree_path(owner, repo, issue_num, cfg, provider)
+        except Exception as e:  # Guard is best-effort; never block the PR on it
+            dbg.debug("SHIP: base-branch existence check failed: %s", e)
+            wt = None
+        base_branch, base_fallback_note = resolve_pr_base_branch(
+            wt, base_branch, owner=owner, repo=repo, token=token, provider=provider,
+        )
 
     # Build informative PR body from task data
-    fix_summary = task.get("fix_summary", "") or ""
-    issue_body = task.get("body", "") or ""
-    body_parts = [f"Fixes #{issue_num}"]
-    if issue_body:
-        body_parts.append(f"**Issue:**\n\n{issue_body}")
-    if fix_summary:
-        body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
-    body_parts.append("\nOpened by autoSWE.")
-    pr_body = "\n\n".join(body_parts)
+    pr_body = build_pr_body(
+        issue_num,
+        issue_body=task.get("body", "") or "",
+        fix_summary=task.get("fix_summary", "") or "",
+    )
     pr_title = f"Fixes #{issue_num}: {title}"
     if target_branch:
         # No "Fixes #N" here: a closing keyword would close the control issue
@@ -199,12 +247,12 @@ def open_pr(
     if existing is not None:
         pr_url = existing.url or f"#{existing.number}"
         pr_ref = _pr_ref(pr_url)
-        pr_display = _pr_display(pr_url, existing.number, provider)
+        pr_display = _pr_display(pr_url, existing.number, provider, vcs=vcs)
         dbg.debug("SHIP: pr_url=%s", pr_url)
         log(f"[SHIP] PR already exists: {pr_ref} base={base_branch} head={branch}")
         with contextlib.suppress(Exception):
             tracker.post_comment(issue_num,
-                f"Pull request already exists: {pr_display}{AUTOSWE_BOT_FOOTER}")
+                f"Pull request already exists: {pr_display}\n{BOT_MARKER}")
         _record_pr(task, pr_url, existing.number)
         with contextlib.suppress(Exception):
             ensure_links(task, rcfg, cfg, phase="pr_open", vcs=vcs)
@@ -216,19 +264,20 @@ def open_pr(
             base=base_branch,
             title=pr_title,
             body=pr_body,
+            link_issue=not bool(target_branch or task.get("sync_into")),
         )
         pr_url = pr_result.url
         pr_ref = _pr_ref(pr_url)
-        pr_display = _pr_display(pr_url, pr_result.number, provider)
+        pr_display = _pr_display(pr_url, pr_result.number, provider, vcs=vcs)
         dbg.debug("SHIP: pr_url=%s", pr_url)
         log(f"[SHIP] PR created: {pr_ref} base={base_branch} head={branch}")
         with contextlib.suppress(Exception):
             tracker.post_comment(issue_num,
-               "Pull request opened: " + pr_display + base_fallback_note + AUTOSWE_BOT_FOOTER)
+               f"Pull request opened: {pr_display}{base_fallback_note}\n{BOT_MARKER}")
         _record_pr(task, pr_url, pr_result.number)
         with contextlib.suppress(Exception):
             ensure_links(task, rcfg, cfg, phase="pr_open", vcs=vcs)
         return f"DONE: PR {pr_display}"
     except Exception as e:  # Poller resilience — any PR creation failure is caught and reported
         dbg.error("open_pr: failed: %s", e, exc_info=True)
-        return f"FAILED: could not create PR: {e}"
+        return f"FAILED: could not create PR: {mask_sensitive(str(e))}"

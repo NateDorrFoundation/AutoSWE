@@ -88,6 +88,21 @@ def _build_task_dict(world: World, action: Action) -> dict:
 # Action -> handler router
 # ---------------------------------------------------------------------------
 
+PURE_ACTION_KINDS = frozenset({
+    "noop",
+    "skip",
+    "abort",
+    "post_welcome",
+    "advance_watermark",
+    "mark_failed_limit",
+    "refused",
+    "ci_failed",
+    "ci_recovered",
+    "ci_error_warn",
+    "retry_deferred_pr",
+})
+
+
 def run(
     action: Action,
     world: World,
@@ -107,12 +122,7 @@ def run(
     kind = action.kind
 
     # Pure actions — no Claude run
-    if kind in (
-        "noop", "skip", "abort", "post_welcome",
-        "advance_watermark", "mark_failed_limit", "refused",
-        "ci_failed", "ci_recovered", "ci_error_warn",
-        "retry_deferred_pr",
-    ):
+    if kind in PURE_ACTION_KINDS:
         return None
 
     task = _build_task_dict(world, action)
@@ -234,7 +244,7 @@ def _append_ci_failures(guidance: str, world: World, cfg: dict, repo_cfg: dict) 
     try:
         from autoswe.providers.factory import get_vcs
         vcs = get_vcs(repo_cfg)
-        branch = world.task.plan_branch or vcs.branch_name(world.task.issue_number)
+        branch = vcs.branch_name(world.task.issue_number)
         max_chars = cfg.get("CI_LOG_MAX_CHARS", 4000)
         failures = vcs.get_ci_failures(branch, ci.head_sha, max_chars=max_chars)
     except Exception as e:
@@ -323,7 +333,7 @@ def _run_sync(
                 f"Merging `origin/{sync_base}` into "
                 f"`{work_branch}`&hellip;{BOT_MARKER}"
             )
-        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg)
+        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg, token=token)
         log(f"[SYNC] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} ahead={result.get('ahead', 0)}")
         if result.get("synced"):
             branch = result["branch"]
@@ -410,7 +420,7 @@ def _run_catchup(
     try:
         worktree_mod.ensure_clone(owner, repo, token, cfg, downstream, provider, default_branch=base_branch)
         main = worktree_mod.main_clone_path(owner, repo, cfg, provider)
-        worktree_mod.fetch_prune(main)
+        worktree_mod.fetch_prune(main, owner=owner, repo=repo, token=token, provider=provider)
         for branch in (upstream, downstream):
             if not worktree_mod.remote_branch_exists(main, branch):
                 return DispatchResult(done_content=f"FAILED: `{branch}` does not exist on origin")
@@ -430,12 +440,17 @@ def _run_catchup(
                 owner, repo, issue_num, downstream, token, cfg, provider,
                 default_branch=base_branch, pull_strategy="reset", push_new=True,
             )
+        else:
+            worktree_mod.reset_clean(wt, downstream)
         if progress_callback:
             progress_callback(f"Merging `origin/{upstream}` into `{downstream}`'s catch-up branch&hellip;")
         # Catch-up is always a merge: a rebase would rewrite the downstream work
         # branch and, once squash/rebase merged, break ancestry for the next run.
         merge_cfg = {**cfg, "SYNC_STRATEGY": "merge"}
-        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, upstream, provider, merge_cfg)
+        result = worktree_mod.sync_branch(
+            wt, owner, repo, issue_num, upstream, provider, merge_cfg,
+            token=token, reset_to_remote=False,
+        )
         log(f"[CATCHUP] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} behind={behind}")
 
         conflict_files: list[str] = []
@@ -517,7 +532,7 @@ def _sync_before_dispatch(
             default_branch=base_branch, pull_strategy="reset", push_new=True,
         )
 
-    sync_result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg)
+    sync_result = worktree_mod.sync_branch(wt, owner, repo, issue_num, sync_base, provider, cfg, token=token)
     log(f"[SYNC] {task['id']} pre-{phase} synced={sync_result.get('synced')} conflict={sync_result.get('conflict')}")
 
     if sync_result.get("conflict") and sync_result.get("rebase"):

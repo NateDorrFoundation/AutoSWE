@@ -46,7 +46,10 @@ Configuration:
 """
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -65,10 +68,13 @@ _OUTPUT_TAIL_CHARS = 3000
 # pytest exit code 5: "no tests were collected" — there is nothing to gate on.
 _PYTEST_NO_TESTS_EXIT = 5
 
-# ``No module named x`` / ``No module named 'x'`` on stderr means the runner
-# (or the suite's own deps) is missing — an infrastructure problem, not a
-# red suite. The -m form has no quotes; import errors inside a script do.
-_NO_MODULE_RE = re.compile(r"No module named\s+[\"']?([A-Za-z0-9_.\-]+)")
+# Unquoted ``python -m <runner>`` form emitted by the Python interpreter itself
+# (e.g. ``python.exe: No module named no_such_module_xyz``). Must NOT match
+# ``ModuleNotFoundError: No module named '...'`` or ``ImportError: ...`` from
+# broken imports inside the repo.
+_NO_MODULE_RE = re.compile(
+    r"(?m)^(?!.*(?:ModuleNotFoundError|ImportError))[^\r\n]*?:\s*No module named\s+([A-Za-z0-9_.\-]+)\s*$"
+)
 
 _REQ_PYTEST_RE = re.compile(r"(^|\n)\s*pytest\b")
 
@@ -169,7 +175,12 @@ def resolve_test_command(wt: Path, cfg: dict | None, repo_cfg: dict | None) -> t
     if isinstance(global_cmd, str) and global_cmd.strip():
         return global_cmd.strip(), "cfg"
     if wt.is_dir() and detect_python_suite(wt):
-        return f"{sys.executable} -m pytest -q", "python-detect"
+        quoted_exe = (
+            subprocess.list2cmdline([sys.executable])
+            if os.name == "nt"
+            else shlex.quote(sys.executable)
+        )
+        return f"{quoted_exe} -m pytest -q", "python-detect"
     return "", "none"
 
 
@@ -183,6 +194,43 @@ def _tail(text: str | None, limit: int = _OUTPUT_TAIL_CHARS) -> str:
     if len(text) <= limit:
         return text
     return "…" + text[-limit:]
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Best-effort kill of *proc* and its child process tree."""
+    pid = proc.pid
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def run_test_gate(
@@ -212,21 +260,15 @@ def run_test_gate(
 
     start = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             cwd=str(wt),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=(os.name != "nt"),
             **GIT_TEXT_ARGS,
-        )
-    except subprocess.TimeoutExpired:
-        reason = f"test gate timed out after {timeout}s"
-        dbg.warning("TEST GATE: %s — skipping (non-gating)", reason)
-        return GateResult(
-            ok=True, ran=False, reason=reason, command=command,
-            duration_seconds=round(time.monotonic() - start, 2),
         )
     except OSError as e:
         reason = f"test gate could not run: {e}"
@@ -235,9 +277,24 @@ def run_test_gate(
             ok=True, ran=False, reason=reason, command=command,
             duration_seconds=round(time.monotonic() - start, 2),
         )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        reason = f"test gate timed out after {timeout}s"
+        dbg.warning("TEST GATE: %s — skipping (non-gating)", reason)
+        return GateResult(
+            ok=True, ran=False, reason=reason, command=command,
+            duration_seconds=round(time.monotonic() - start, 2),
+        )
     duration = round(time.monotonic() - start, 2)
     combined = "\n".join(
-        part for part in (proc.stdout, proc.stderr) if part and part.strip()
+        part for part in (stdout, stderr) if part and part.strip()
     )
     output = _tail(combined)
 
@@ -249,7 +306,8 @@ def run_test_gate(
         )
 
     # No tests collected (pytest exit 5) → nothing to gate on.
-    if proc.returncode == _PYTEST_NO_TESTS_EXIT:
+    is_pytest = source == "python-detect" or bool(re.search(r"\bpytest\b", command))
+    if proc.returncode == _PYTEST_NO_TESTS_EXIT and is_pytest:
         dbg.warning("TEST GATE: pytest collected no tests (exit 5) — passing")
         return GateResult(
             ok=True, ran=False, reason="no tests collected (pytest exit 5)",
@@ -259,8 +317,8 @@ def run_test_gate(
     # Runner (or suite dependency) missing → infrastructure problem, not a
     # red suite. Only applied when the runner never started (no stdout) — a
     # suite that did start and errored on an import is a real failure.
-    if not (proc.stdout or "").strip():
-        missing = _NO_MODULE_RE.search(proc.stderr or "")
+    if not (stdout or "").strip():
+        missing = _NO_MODULE_RE.search(stderr or "")
         if missing:
             reason = f"module '{missing.group(1)}' is not importable — gate skipped"
             dbg.warning("TEST GATE: %s — skipping (non-gating)", reason)

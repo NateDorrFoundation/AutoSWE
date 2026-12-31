@@ -4,14 +4,14 @@ from __future__ import annotations
 from autoswe.core.logging_utils import get_debug_logger
 from autoswe.core.redact import redact_outbound
 from autoswe.providers.base import Capability, NormalizedComment, NormalizedIssue
-from autoswe.tracking import api as gh_api
-from autoswe.tracking.assignment import _auto_assign_issue, _get_authenticated_user
-from autoswe.tracking.comments import BOT_MARKER
-from autoswe.tracking.labels import (
+from autoswe.providers.github import api as gh_api
+from autoswe.providers.github.assignment import _auto_assign_issue, _get_authenticated_user
+from autoswe.providers.github.labels import (
     _ensure_repo_labels,
     _get_autoswe_status,
     _set_autoswe_status,
 )
+from autoswe.tracking.comments import BOT_MARKER
 
 dbg = get_debug_logger()
 
@@ -268,7 +268,7 @@ class GitHubTracker:
             owner=self._owner,
             repo=self._repo,
             state=raw.get("state", "open"),
-            base_branch=raw.get("base_branch", "main"),
+            base_branch=raw.get("base_branch") or self._repo_cfg.get("base_branch") or "main",
             labels=labels,
             status=status,
             is_pull_request=raw.get("pull_request") is not None,

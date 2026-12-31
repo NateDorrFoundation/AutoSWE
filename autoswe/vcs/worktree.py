@@ -1,7 +1,10 @@
+import base64
+import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import unquote, urlparse, urlunparse
 
 from autoswe.core.config import AUTOSWE_DIR
 from autoswe.core.constants import GIT_TEXT_ARGS
@@ -10,6 +13,53 @@ from autoswe.providers.factory import get_vcs
 from autoswe.vcs.linkage import ensure_links
 
 dbg = get_debug_logger()
+
+
+def _split_url_auth(url: str) -> tuple[str, dict[str, str]]:
+    """Strip HTTP(S) basic-auth credentials from *url* into git env config.
+
+    Returns ``(clean_url, auth_env)`` where *auth_env* sets
+    ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_0``/``GIT_CONFIG_VALUE_0`` with an
+    ``http.<origin>.extraheader`` Authorization header so PATs are never
+    persisted in ``.git/config`` or exposed in ``git`` argv.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme in ("http", "https") and (
+        parsed.username is not None or parsed.password is not None
+    ):
+        hostname = parsed.hostname or ""
+        host_port = f"[{hostname}]" if ":" in hostname else hostname
+        if parsed.port is not None:
+            host_port = f"{host_port}:{parsed.port}"
+        clean_url = urlunparse(
+            (parsed.scheme, host_port, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+        user = unquote(parsed.username or "")
+        password = unquote(parsed.password or "")
+        basic = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        origin = f"{parsed.scheme}://{host_port}/"
+        return (
+            clean_url,
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"http.{origin}.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+            },
+        )
+    return url, {}
+
+
+def _git_auth_env(owner: str, repo: str, token: str, provider: str = "github") -> dict[str, str]:
+    """Return git env vars carrying HTTP basic auth for the given repo/token."""
+    if not token:
+        return {}
+    repo_cfg = {"owner": owner, "repo": repo, "token": token, "provider": provider}
+    try:
+        clone_url = get_vcs(repo_cfg).clone_url()
+    except Exception as e:
+        dbg.debug("_git_auth_env: clone_url failed: %s", e)
+        return {}
+    return _split_url_auth(clone_url)[1]
 
 
 def get_remote_branch_sha(
@@ -30,15 +80,28 @@ def get_remote_branch_sha(
     except Exception as e:  # VCS provider clone_url() can fail for missing token, bad provider, etc.
         dbg.debug("get_remote_branch_sha: clone_url failed: %s", e)
         return None
+    clean_url, auth_env = _split_url_auth(clone_url)
     try:
+        run_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **auth_env}
         result = subprocess.run(
-            ["git", "-c", "credential.helper=", "ls-remote", clone_url, branch],
-            capture_output=True, text=True, timeout=15, **GIT_TEXT_ARGS,
+            ["git", "-c", "credential.helper=", "ls-remote", clean_url, branch],
+            capture_output=True, text=True, timeout=15, env=run_env, **GIT_TEXT_ARGS,
         )
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.split()[0]
     except Exception as e:  # subprocess can raise TimeoutExpired, OSError, etc.
         dbg.debug("get_remote_branch_sha: ls-remote failed: %s", e)
+    return None
+
+
+def get_git_head(wt: Path) -> str | None:
+    """Return git HEAD SHA of the worktree, or None on error."""
+    result = subprocess.run(
+        ["git", "-C", str(wt), "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=10, **GIT_TEXT_ARGS,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
     return None
 
 
@@ -78,10 +141,22 @@ def worktree_path(owner: str, repo: str, issue_num: int, cfg: dict, provider: st
     return _repo_dir(owner, repo, cfg, provider) / f"issue-{issue_num}"
 
 
-def _run(args: list, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def _run(
+    args: list,
+    cwd: Path | None = None,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 120,
+) -> subprocess.CompletedProcess:
     if args and args[0] == "git":
         args = [args[0], "-c", "credential.helper=", *args[1:]]
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=check, **GIT_TEXT_ARGS)
+    run_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        args, cwd=cwd, capture_output=True, text=True, check=check,
+        env=run_env, timeout=timeout, **GIT_TEXT_ARGS,
+    )
 
 
 # Lines written to the shared repo-local git exclude. These keep build
@@ -131,7 +206,7 @@ def _ensure_repo_exclude(main: Path) -> None:
         dbg.debug("ensure_repo_exclude failed (non-fatal): %s", e)
 
 
-def _get_default_branch(main: Path, base_branch: str) -> str:
+def _get_default_branch(main: Path, base_branch: str, *, auth_env: dict[str, str] | None = None) -> str:
     """Determine the repo's actual default branch for _main checkout.
 
     Fallback chain:
@@ -183,6 +258,7 @@ def _get_default_branch(main: Path, base_branch: str) -> str:
     symref = _run(
         ["git", "-C", str(main), "ls-remote", "--symref", "origin", "HEAD"],
         check=False,
+        **({"env": auth_env} if auth_env else {}),
     )
     if symref.returncode == 0:
         for line in symref.stdout.splitlines():
@@ -201,6 +277,7 @@ def _get_default_branch(main: Path, base_branch: str) -> str:
         result = _run(
             ["git", "-C", str(main), "ls-remote", "--heads", "origin", candidate],
             check=False,
+            **({"env": auth_env} if auth_env else {}),
         )
         if result.returncode == 0 and result.stdout.strip():
             return candidate
@@ -237,25 +314,26 @@ def ensure_clone(
     """Ensure _main/ clone exists and is up to date."""
     main = main_clone_path(owner, repo, cfg, provider)
     repo_cfg = {"owner": owner, "repo": repo, "token": token, "provider": provider}
-    clone_url = get_vcs(repo_cfg).clone_url()
+    clean_url, auth_env = _split_url_auth(get_vcs(repo_cfg).clone_url())
+    env_kw = {"env": auth_env} if auth_env else {}
     if not main.exists():
         main.parent.mkdir(parents=True, exist_ok=True)
         log(f"[WORKTREE] Cloning {owner}/{repo} -> {main}")
-        _run(["git", "clone", clone_url, str(main)])
+        _run(["git", "clone", clean_url, str(main)], **env_kw)
         # Same branch selection as the existing-clone path (issue #260):
         # base_branch may be a custom --branch value that doesn't exist on
         # origin yet, so the fresh-clone path must verify the repo's default
         # branch, never the raw --branch value. A fresh clone lands on the
         # remote default branch, which can differ from branch_for_main — the
         # helper's checkout/reset forces _main onto it.
-        branch_for_main = default_branch or _get_default_branch(main, base_branch)
+        branch_for_main = default_branch or _get_default_branch(main, base_branch, auth_env=auth_env)
         _checkout_main_branch(main, owner, repo, branch_for_main)
     else:
-        # Update the remote URL so token stays current
-        _run(["git", "-C", str(main), "remote", "set-url", "origin", clone_url])
+        # Strip any legacy embedded PAT from origin URL in _main/.git/config
+        _run(["git", "-C", str(main), "remote", "set-url", "origin", clean_url])
         # Hard pull so _main is always current for new worktrees.
-        _run(["git", "-C", str(main), "fetch", "origin"])
-        branch_for_main = default_branch or _get_default_branch(main, base_branch)
+        _run(["git", "-C", str(main), "fetch", "origin"], **env_kw)
+        branch_for_main = default_branch or _get_default_branch(main, base_branch, auth_env=auth_env)
         _checkout_main_branch(main, owner, repo, branch_for_main)
 
     # Regardless of fresh-clone vs. reuse, keep the shared repo-local exclude
@@ -285,14 +363,25 @@ def resolve_branch_head(wt: Path) -> str | None:
     return sha or None
 
 
-def fetch_prune(main: Path) -> None:
+def fetch_prune(
+    main: Path,
+    *,
+    owner: str = "",
+    repo: str = "",
+    token: str = "",
+    provider: str = "github",
+) -> None:
     """Prune the main clone's remote-tracking refs to match the remote.
 
     After this call, ``refs/remotes/origin/<branch>`` exists iff the branch
     still exists on the remote. This is what makes :func:`remote_branch_exists`
     a cheap local check instead of a round-trip per branch.
     """
-    _run(["git", "-C", str(main), "fetch", "--prune", "origin"], check=False)
+    auth_env = _git_auth_env(owner, repo, token, provider)
+    _run(
+        ["git", "-C", str(main), "fetch", "--prune", "origin"],
+        **({"env": auth_env} if auth_env else {}),
+    )
 
 
 def remote_branch_exists(main: Path, branch: str) -> bool:
@@ -309,7 +398,15 @@ def remote_branch_exists(main: Path, branch: str) -> bool:
     return result.returncode == 0
 
 
-def remote_branch_exists_on(wt: Path, branch: str) -> bool:
+def remote_branch_exists_on(
+    wt: Path,
+    branch: str,
+    *,
+    owner: str = "",
+    repo: str = "",
+    token: str = "",
+    provider: str = "github",
+) -> bool:
     """Live check (``git ls-remote``) that ``refs/heads/<branch>`` exists on origin.
 
     Unlike :func:`remote_branch_exists` this does not trust local
@@ -317,9 +414,11 @@ def remote_branch_exists_on(wt: Path, branch: str) -> bool:
     question. A failed ``ls-remote`` (network, no origin, no git dir) yields
     False, so callers must treat this as best-effort.
     """
+    auth_env = _git_auth_env(owner, repo, token, provider)
     result = _run(
         ["git", "-C", str(wt), "ls-remote", "origin", f"refs/heads/{branch}"],
         check=False,
+        **({"env": auth_env} if auth_env else {}),
     )
     return result.returncode == 0 and bool(result.stdout.strip())
 
@@ -340,15 +439,24 @@ def branch_divergence(main: Path, into: str, from_: str) -> tuple[int, int]:
     return int(ahead), int(behind)
 
 
-def remote_default_branch(wt: Path) -> str | None:
+def remote_default_branch(
+    wt: Path,
+    *,
+    owner: str = "",
+    repo: str = "",
+    token: str = "",
+    provider: str = "github",
+) -> str | None:
     """The repo's actual default branch per origin, or None.
 
     Uses ``git ls-remote --symref origin HEAD`` so the answer comes from the
     remote (works even when local tracking refs are stale or absent).
     """
+    auth_env = _git_auth_env(owner, repo, token, provider)
     result = _run(
         ["git", "-C", str(wt), "ls-remote", "--symref", "origin", "HEAD"],
         check=False,
+        **({"env": auth_env} if auth_env else {}),
     )
     if result.returncode != 0:
         return None
@@ -398,6 +506,7 @@ def purge_gone_branches(
     cfg: dict,
     provider: str = "github",
     skip_issue_numbers: set[int] | None = None,
+    token: str = "",
 ) -> list[str]:
     """Remove local worktrees + branches whose remote branch no longer exists.
 
@@ -425,7 +534,7 @@ def purge_gone_branches(
 
     skip = skip_issue_numbers or set()
     try:
-        fetch_prune(main)
+        fetch_prune(main, owner=owner, repo=repo, token=token, provider=provider)
     except Exception as e:  # fetch can raise (network, credentials) — treat as "no purge"
         dbg.debug("purge_gone_branches: fetch --prune failed for %s/%s: %s", owner, repo, e)
         return []
@@ -536,13 +645,23 @@ def _git_operation_in_progress(wt: Path) -> str | None:
         )
         if git_path.returncode == 0:
             path_str = git_path.stdout.strip()
-            if path_str and Path(path_str).exists():
-                return "rebase"
+            if path_str:
+                p = Path(path_str)
+                if not p.is_absolute():
+                    p = wt / p
+                if p.exists():
+                    return "rebase"
 
     return None
 
 
-def _apply_pull_strategy(wt: Path, branch: str, strategy: str) -> list[str]:
+def _apply_pull_strategy(
+    wt: Path,
+    branch: str,
+    strategy: str,
+    *,
+    auth_env: dict[str, str] | None = None,
+) -> list[str]:
     """Pull origin/<branch> into the worktree according to *strategy*.
 
     Returns list of conflicted files (only when strategy="merge" and conflicts exist).
@@ -550,10 +669,11 @@ def _apply_pull_strategy(wt: Path, branch: str, strategy: str) -> list[str]:
     if strategy == "none":
         return []
 
+    env_kw = {"env": auth_env} if auth_env else {}
     # A freshly-forked local branch (e.g. after read-only /plan, or before the
     # first push) has no remote ref yet — fetching it errors 128. Treat a failed
     # branch fetch as "nothing to pull" and reuse the local branch as-is.
-    fetched = _run(["git", "-C", str(wt), "fetch", "origin", branch], check=False)
+    fetched = _run(["git", "-C", str(wt), "fetch", "origin", branch], check=False, **env_kw)
     if fetched.returncode != 0:
         log(f"[WORKTREE] origin/{branch} not found — skipping pull (new branch)")
         return []
@@ -575,7 +695,7 @@ def _apply_pull_strategy(wt: Path, branch: str, strategy: str) -> list[str]:
         return conflict_files
 
     # Clean merge — push so origin and local stay in sync
-    _run(["git", "-C", str(wt), "push", "origin", branch])
+    _run(["git", "-C", str(wt), "push", "origin", branch], **env_kw)
     log(f"[WORKTREE] Merged origin/{branch} into {branch} and pushed")
     return []
 
@@ -605,10 +725,14 @@ def create_worktree(
     repo_cfg = {"owner": owner, "repo": repo, "token": token, "provider": provider}
     branch = get_vcs(repo_cfg).branch_name(issue_num)
     wt = worktree_path(owner, repo, issue_num, cfg, provider)
+    auth_env = _git_auth_env(owner, repo, token, provider)
+    env_kw = {"env": auth_env} if auth_env else {}
 
     if wt.exists():
         log(f"[WORKTREE] Reusing {wt}")
-        _apply_pull_strategy(wt, branch, pull_strategy)
+        conflicts = _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        if conflicts:
+            log(f"[WORKTREE] Unresolved merge conflicts in {wt}: {', '.join(conflicts)}")
         return wt
 
     # Check if branch already exists remotely
@@ -620,7 +744,9 @@ def create_worktree(
     new_branch = False
     if branch_exists:
         _run(["git", "-C", str(main), "worktree", "add", str(wt), branch])
-        _apply_pull_strategy(wt, branch, pull_strategy)
+        conflicts = _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        if conflicts:
+            log(f"[WORKTREE] Unresolved merge conflicts in {wt}: {', '.join(conflicts)}")
     else:
         new_branch = True
         # Verify base_branch exists on origin before creating worktree.
@@ -653,8 +779,8 @@ def create_worktree(
             _run([
                 "git", "-C", str(main), "push", "origin",
                 f"origin/{fork_point}:refs/heads/{base_branch}",
-            ])
-            _run(["git", "-C", str(main), "fetch", "origin", base_branch], check=False)
+            ], **env_kw)
+            _run(["git", "-C", str(main), "fetch", "origin", base_branch], check=False, **env_kw)
             log(
                 f"[WORKTREE] {owner}/{repo}#{issue_num} base branch "
                 f"'{base_branch}' missing — created from '{fork_point}' on origin"
@@ -683,14 +809,14 @@ def create_worktree(
                 )
 
     if new_branch and push_new:
-        _run(["git", "-C", str(main), "push", "-u", "origin", branch])
+        _run(["git", "-C", str(main), "push", "-u", "origin", branch], **env_kw)
         log(f"[WORKTREE] Pushed new branch {branch} -> origin (track=true)")
 
     log(f"[WORKTREE] Created {wt} on branch {branch}")
     return wt
 
 
-def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, base_branch: str = "main", provider: str = "github", *, before_sha: str | None = None, cfg: dict | None = None) -> dict:
+def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, base_branch: str = "main", provider: str = "github", *, before_sha: str | None = None, cfg: dict | None = None, token: str = "") -> dict:
     """Stage, commit (if changes), and push.
 
     When ``LINK_COMMIT_TRAILER`` is enabled (default) *msg* gets the
@@ -745,11 +871,16 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
             _run(["git", "-C", str(wt), "commit", "--no-edit"])
             log("[WORKTREE] Completed in-progress merge")
         else:
-            _run(["git", "-C", str(wt), "rebase", "--continue"], check=False)
+            _run(
+                ["git", "-C", str(wt), "rebase", "--continue"],
+                env={"GIT_EDITOR": "true"}, check=True,
+            )
             log("[WORKTREE] Completed in-progress rebase")
 
     # Fetch latest remote state (keeps token current, picks up prior pushes)
-    _run(["git", "-C", str(wt), "fetch", "origin"], check=False)
+    auth_env = _git_auth_env(owner, repo, token, provider)
+    env_kw = {"env": auth_env} if auth_env else {}
+    _run(["git", "-C", str(wt), "fetch", "origin"], check=False, **env_kw)
 
     # Baseline for "new commits from this session". Prefer the pre-session head
     # captured by the caller (before_sha) — a pushed session commit moves
@@ -798,19 +929,31 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
         shas = [s.split()[0] for s in ahead_lines if s.strip()]
         log(f"[WORKTREE] Detected {count} agent commit(s) on {branch}: {shas}")
         dbg.debug("WORKTREE: %d auto-commits from session — preserving trail", count)
+        # Stage any uncommitted/untracked changes before amending/pushing so
+        # edits made after the agent's last commit are never silently dropped.
+        _run([
+            "git", "-C", str(wt), "add", "-A",
+            ":(exclude)**/__pycache__/", ":(exclude)**/*.pyc", ":(exclude)**/.pytest_cache/",
+        ])
+        diff = _run(["git", "-C", str(wt), "diff", "--cached", "--quiet"], check=False)
         # If HEAD is a merge commit (e.g., from resolving pull-conflicts),
-        # skip the amend — push the merge commit as-is.
+        # skip the amend — create a new commit if there are staged changes, then push.
         parents_output = _run(["git", "-C", str(wt), "rev-list", "--parents", "-n", "1", "HEAD"]).stdout.strip().split()
         is_merge = len(parents_output) > 2  # commit hash + 2 or more parents
         if is_merge:
-            log("[WORKTREE] HEAD is a merge commit — pushing without amend")
-            _run(["git", "-C", str(wt), "push", "-f", "origin", branch])
+            if diff.returncode != 0:
+                _run(["git", "-C", str(wt), "commit", "-m", msg])
+                log(f"[WORKTREE] HEAD is a merge commit — committed staged changes on top on {branch}")
+            else:
+                log("[WORKTREE] HEAD is a merge commit — pushing without amend")
+            _run(["git", "-C", str(wt), "push", "-f", "origin", branch], **env_kw)
         else:
-            # Reword the last commit to use the proper "Fixes #N" message,
-            # preserving all other auto-commits as individual commits.
-            _run(["git", "-C", str(wt), "commit", "--amend", "-m", msg, "--no-edit"])
+            # Reword the last commit (incorporating any newly staged edits) to
+            # use the proper "Fixes #N" message, preserving all other
+            # auto-commits as individual commits.
+            _run(["git", "-C", str(wt), "commit", "--amend", "-m", msg])
             log(f"[WORKTREE] Reworded last commit on {branch} ({count} commit(s) preserved)")
-            _run(["git", "-C", str(wt), "push", "-f", "origin", branch])
+            _run(["git", "-C", str(wt), "push", "-f", "origin", branch], **env_kw)
             log(f"[WORKTREE] git push -f origin {branch}")
         commit_sha = _run(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip()
         log(f"[WORKTREE] git commit ({commit_sha[:8]}) on {branch}: {msg[:60]!r}")
@@ -833,14 +976,19 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
         log(f"[WORKTREE] No changes to commit in {wt}")
         return {"committed": False}
     _run(["git", "-C", str(wt), "commit", "-m", msg])
-    _run(["git", "-C", str(wt), "push", "-u", "origin", branch])
+    _run(["git", "-C", str(wt), "push", "-u", "origin", branch], **env_kw)
     commit_sha = _run(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip()
     dbg.debug("WORKTREE: committed and pushed %s sha=%s", branch, commit_sha)
     log(f"[WORKTREE] Committed and pushed {branch} ({commit_sha[:8]})")
     return {"committed": True, "commit_sha": commit_sha, "branch": branch}
 
 
-def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: str = "main", provider: str = "github", cfg: dict | None = None) -> dict:
+def sync_branch(
+    wt: Path, owner: str, repo: str, issue_num: int,
+    base_branch: str = "main", provider: str = "github",
+    cfg: dict | None = None, token: str = "",
+    *, reset_to_remote: bool = True,
+) -> dict:
     """Merge or rebase the latest base branch into the worktree branch.
 
     Strategy is controlled by ``cfg["SYNC_STRATEGY"]``:
@@ -890,11 +1038,16 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
             _run(["git", "-C", str(wt), "commit", "--no-edit"])
             log("[WORKTREE] Completed in-progress merge before sync")
         else:
-            _run(["git", "-C", str(wt), "rebase", "--continue"], check=False)
+            _run(
+                ["git", "-C", str(wt), "rebase", "--continue"],
+                env={"GIT_EDITOR": "true"}, check=True,
+            )
             log("[WORKTREE] Completed in-progress rebase before sync")
 
     # Fetch latest remote state
-    fetched = _run(["git", "-C", str(wt), "fetch", "origin"], check=False)
+    auth_env = _git_auth_env(owner, repo, token, provider)
+    env_kw = {"env": auth_env} if auth_env else {}
+    fetched = _run(["git", "-C", str(wt), "fetch", "origin"], check=False, **env_kw)
     if fetched.returncode != 0:
         err = (fetched.stdout + " " + fetched.stderr).strip()
         log(f"[WORKTREE] fetch origin failed (continuing best-effort): {err}")
@@ -903,17 +1056,22 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
     # Capture HEAD before merge to detect if sync moved it
     head_before = _run(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip()
 
-    # Reset to origin/branch so local state matches remote before merging
-    # Only reset if the remote ref exists — fresh branches haven't been pushed yet
-    remote_exists = _run(
-        ["git", "-C", str(wt), "show-ref", "--verify", f"refs/remotes/origin/{branch}"],
-        check=False,
-    )
-    if remote_exists.returncode == 0:
-        _run(["git", "-C", str(wt), "reset", "--hard", f"origin/{branch}"])
-        log(f"[WORKTREE] Reset {branch} to origin/{branch}")
+    # Reset to origin/branch so local state matches remote before merging.
+    # Only reset when requested and the remote ref exists — fresh branches
+    # haven't been pushed yet, and callers like /catchup reset to a different
+    # base (origin/<downstream>) before calling sync_branch.
+    if reset_to_remote:
+        remote_exists = _run(
+            ["git", "-C", str(wt), "show-ref", "--verify", f"refs/remotes/origin/{branch}"],
+            check=False,
+        )
+        if remote_exists.returncode == 0:
+            _run(["git", "-C", str(wt), "reset", "--hard", f"origin/{branch}"])
+            log(f"[WORKTREE] Reset {branch} to origin/{branch}")
+        else:
+            log(f"[WORKTREE] origin/{branch} not found — skipping reset (new branch)")
     else:
-        log(f"[WORKTREE] origin/{branch} not found — skipping reset (new branch)")
+        log(f"[WORKTREE] Skipping reset to origin/{branch} (reset_to_remote=False)")
 
     if strategy == "rebase":
         rebase_result = _run(
@@ -937,7 +1095,7 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
         log(f"[WORKTREE] Rebased {branch} onto origin/{base_branch}")
 
         # Rebase rewrites history — push with --force-with-lease
-        _run(["git", "-C", str(wt), "push", "--force-with-lease", "origin", branch])
+        _run(["git", "-C", str(wt), "push", "--force-with-lease", "origin", branch], **env_kw)
         log(f"[WORKTREE] git push --force-with-lease origin {branch}")
     else:
         # Merge the latest base branch (append-only, no history rewrite)
@@ -968,9 +1126,16 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
 
         log(f"[WORKTREE] Merged origin/{base_branch} into {branch}")
 
-        # Plain push — merge is append-only so no force needed
-        _run(["git", "-C", str(wt), "push", "origin", branch])
-        log(f"[WORKTREE] git push origin {branch}")
+        if reset_to_remote:
+            # Plain push — merge is append-only so no force needed
+            _run(["git", "-C", str(wt), "push", "origin", branch], **env_kw)
+            log(f"[WORKTREE] git push origin {branch}")
+        else:
+            # Caller reset HEAD away from origin/<branch> (e.g. /catchup reset
+            # to origin/<downstream>), so the merge result may diverge from the
+            # old remote branch and require --force-with-lease.
+            _run(["git", "-C", str(wt), "push", "--force-with-lease", "origin", branch], **env_kw)
+            log(f"[WORKTREE] git push --force-with-lease origin {branch}")
 
     # Count commits ahead of base branch
     ahead = _run(["git", "-C", str(wt), "log", f"origin/{base_branch}..HEAD", "--oneline"], check=False)
@@ -987,7 +1152,15 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
     }
 
 
-def fast_forward_worktree(wt: Path, branch: str) -> bool:
+def fast_forward_worktree(
+    wt: Path,
+    branch: str,
+    *,
+    owner: str = "",
+    repo: str = "",
+    token: str = "",
+    provider: str = "github",
+) -> bool:
     """Fast-forward the worktree to origin/branch if it's behind.
 
     Fetches the branch, checks if local HEAD is behind origin, and if so,
@@ -996,10 +1169,15 @@ def fast_forward_worktree(wt: Path, branch: str) -> bool:
     Used by fix handlers to ensure the worktree is up-to-date before
     continuing a Claude session, so the agent doesn't operate on stale state.
     """
+    auth_env = _git_auth_env(owner, repo, token, provider)
     old_sha_result = _run(["git", "-C", str(wt), "rev-parse", "--short", "HEAD"], check=False)
     old_sha = old_sha_result.stdout.strip() if old_sha_result.returncode == 0 else None
 
-    _run(["git", "-C", str(wt), "fetch", "origin", branch], check=False)
+    _run(
+        ["git", "-C", str(wt), "fetch", "origin", branch],
+        check=False,
+        **({"env": auth_env} if auth_env else {}),
+    )
 
     behind = _run(
         ["git", "-C", str(wt), "rev-list", "HEAD..origin/" + branch],

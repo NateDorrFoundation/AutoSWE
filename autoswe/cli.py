@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from autoswe.commands import setup
 from autoswe.core.config import QUEUE_FILE, load_config, load_repos_config
 from autoswe.core.logging_utils import get_debug_logger, log
-from autoswe.core.queue_store import _atomic_write, _load_json
+from autoswe.core.queue_store import LockedQueue, _load_json, load_queue
 from autoswe.core.slug import make_slug
 from autoswe.orch.loop import poll as orch_poll
 from autoswe.providers.factory import build_repo_cfg, get_tracker, provider_names
@@ -23,7 +23,6 @@ def main():
     p_poller.add_argument("--max-cycles", type=int, metavar="N", help="Max drain cycles (default: MAX_DRAIN_CYCLES or 50)")
 
     p_sync = sub.add_parser("sync", help="Sync GitHub issue state")
-    p_sync.add_argument("--all", action="store_true")
     p_sync.add_argument("--repo", metavar="OWNER/REPO")
 
     sub.add_parser("dispatch", help="Process pending tasks (inner loop only)")
@@ -75,6 +74,9 @@ def main():
 
 def _cmd_poller(args, cfg):
     drain = getattr(args, "drain", False)
+    max_cycles = getattr(args, "max_cycles", None)
+    if max_cycles is not None:
+        cfg = {**cfg, "MAX_DRAIN_CYCLES": max_cycles}
     mode = "drain" if drain else "full"
     tasks_processed = orch_poll(cfg, mode=mode)
     if not drain:
@@ -167,17 +169,23 @@ def _cmd_queue_list(args, cfg):
         return
     repos_cfg = load_repos_config(cfg)
     rows = sorted(queue.values(), key=lambda t: t.get("created_at", ""))
-    if getattr(args, "status", None):
+    status_filter = getattr(args, "status", None)
+    cached_statuses: dict[str, str] = {}
+    if status_filter:
         filtered = []
         for t in rows:
             try:
-                repo_cfg = build_repo_cfg(t["owner"], t["repo"], cfg, repos_cfg)
-                if "provider" in t:
-                    repo_cfg["provider"] = t["provider"]
+                repo_cfg = build_repo_cfg(
+                    t["owner"], t["repo"], cfg, repos_cfg,
+                    provider=t.get("provider", "github"),
+                )
+                if not repo_cfg.get("pat"):
+                    continue
                 tracker = get_tracker(repo_cfg)
                 issue = tracker.fetch_issue(t["issue_number"])
-                status = tracker.get_status(issue) or "none"
-                if status == args.status:
+                status = tracker.get_status(issue)
+                if (status or "none") == status_filter:
+                    cached_statuses[t["id"]] = status or "-"
                     filtered.append(t)
             except (RuntimeError, KeyError):  # API failures / missing fields are non-fatal for --status filter.
 
@@ -187,18 +195,22 @@ def _cmd_queue_list(args, cfg):
     print(fmt.format("SLUG", "LABEL STATUS", "PR", "CREATED_AT"))
     print("-" * 75)
     for t in rows:
-        label_status = "-"
-        try:
-            repo_cfg = build_repo_cfg(t["owner"], t["repo"], cfg, repos_cfg)
-            if "provider" in t:
-                repo_cfg["provider"] = t["provider"]
-            if repo_cfg.get("pat"):
-                tracker = get_tracker(repo_cfg)
-                issue = tracker.fetch_issue(t["issue_number"])
-                label_status = tracker.get_status(issue) or "-"
-        except (RuntimeError, KeyError):  # Best-effort status lookup per row; fall back to "-".
+        if t["id"] in cached_statuses:
+            label_status = cached_statuses[t["id"]]
+        else:
+            label_status = "-"
+            try:
+                repo_cfg = build_repo_cfg(
+                    t["owner"], t["repo"], cfg, repos_cfg,
+                    provider=t.get("provider", "github"),
+                )
+                if repo_cfg.get("pat"):
+                    tracker = get_tracker(repo_cfg)
+                    issue = tracker.fetch_issue(t["issue_number"])
+                    label_status = tracker.get_status(issue) or "-"
+            except (RuntimeError, KeyError):  # Best-effort status lookup per row; fall back to "-".
 
-            pass
+                pass
         pr = str(t.get("pr_number") or "")
         created = (t.get("created_at", "") or "")[:16]
         print(fmt.format(t["id"][:35], label_status, pr, created))
@@ -222,8 +234,7 @@ def _cmd_queue_status(args, cfg):
     label_status = "-"
     try:
         repos_cfg = load_repos_config(cfg)
-        repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg)
-        repo_cfg["provider"] = provider
+        repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg, provider=provider)
         if repo_cfg.get("pat"):
             tracker = get_tracker(repo_cfg)
             issue = tracker.fetch_issue(args.issue)
@@ -247,18 +258,10 @@ def _cmd_queue_status(args, cfg):
             print(ci_summary)
 
 
-def _cmd_queue_prune(args, cfg):
-    """Remove old done/skipped/closed tasks from the queue."""
-    older_than_days = getattr(args, "older_than_days", 30) or 30
-    dry_run = getattr(args, "dry_run", False)
-
+def _prune_candidates(queue: dict, older_than_days: int) -> list[tuple[str, dict, float]]:
+    """Return queue entries eligible for pruning: (slug, task, age_days)."""
     # Deferred import: only needed for prune; keeps labels module unloaded on other CLI paths.
     from autoswe.tracking.labels import COMPLETED_STATUSES
-
-    queue = _load_json(QUEUE_FILE, {})
-    if not queue:
-        print("Queue is empty. Nothing to prune.")
-        return
 
     now = datetime.now(timezone.utc)
     prune_statuses = COMPLETED_STATUSES | {"skipped"}
@@ -280,21 +283,41 @@ def _cmd_queue_prune(args, cfg):
             else:
                 # No last_synced — too old to keep
                 pruned.append((slug, task, float("inf")))
+    return pruned
 
-    if not pruned:
-        print("No tasks match the prune criteria.")
-        return
+
+def _cmd_queue_prune(args, cfg):
+    """Remove old done/skipped/closed tasks from the queue."""
+    older_than_days = getattr(args, "older_than_days", 30) or 30
+    dry_run = getattr(args, "dry_run", False)
 
     if dry_run:
+        queue = load_queue()
+        if not queue:
+            print("Queue is empty. Nothing to prune.")
+            return
+        pruned = _prune_candidates(queue, older_than_days)
+        if not pruned:
+            print("No tasks match the prune criteria.")
+            return
         print(f"[DRY RUN] Would prune {len(pruned)} task(s) older than {older_than_days} days:")
         for slug, task, age_days in pruned:
             status = task.get("autoswe_status") or "gh_closed"
             print(f"  {slug} (status={status}, age={age_days:.0f}d)")
         return
 
-    # Actually prune
-    for slug, _task, _age in pruned:
-        del queue[slug]
+    with LockedQueue() as lq:
+        if not lq.queue:
+            lq._read_only = True
+            print("Queue is empty. Nothing to prune.")
+            return
+        pruned = _prune_candidates(lq.queue, older_than_days)
+        if not pruned:
+            lq._read_only = True
+            print("No tasks match the prune criteria.")
+            return
+        for slug, _task, _age in pruned:
+            del lq.queue[slug]
+        remaining = len(lq.queue)
 
-    _atomic_write(QUEUE_FILE, queue)
-    print(f"Pruned {len(pruned)} task(s). Remaining: {len(queue)}.")
+    print(f"Pruned {len(pruned)} task(s). Remaining: {remaining}.")

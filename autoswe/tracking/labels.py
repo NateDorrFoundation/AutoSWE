@@ -1,7 +1,6 @@
 import re
 
-from autoswe.core.logging_utils import get_debug_logger, log
-from autoswe.tracking.api import gh_get, gh_get_all, gh_post, gh_put
+from autoswe.core.logging_utils import get_debug_logger
 
 dbg = get_debug_logger()
 
@@ -102,6 +101,32 @@ _CMD_TO_KIND = {
     "/catchup": "catchup",
     "/retry": "retry",
     "/review": "review",
+    "/skip": "skip",
+    "/abort": "abort",
+}
+
+# Action kind → slash command (reverse of _CMD_TO_KIND, excluding pure
+# bookkeeping commands skip/abort that emit() handles directly).
+_KIND_TO_COMMAND = {
+    kind: cmd
+    for cmd, kind in _CMD_TO_KIND.items()
+    if kind not in ("skip", "abort")
+}
+
+# Action kind → phase name (for last_phase / resume_phase)
+_KIND_TO_PHASE = {
+    "plan": "plan",
+    "fix": "fix",
+    "retry": "fix",
+}
+
+# Slash command → phase name. Used for a /retry that REPLAYED a command: the
+# replayed command's phase, not the literal "retry" (fix) — so a replayed /plan
+# records last_phase="plan" and the running label reads planning, not fixing.
+_COMMAND_TO_PHASE = {
+    "/plan": "plan",
+    "/fix": "fix",
+    "/review": "review",
 }
 
 
@@ -167,37 +192,6 @@ def _validate_status(status: str) -> None:
     bare = status[len(_PREFIX):] if status.startswith(_PREFIX) else status
     if bare not in VALID_STATUSES:
         raise ValueError(f"Invalid autoswe_status: {status!r} — not in {sorted(VALID_STATUSES)}")
-
-
-def _ensure_repo_labels(owner: str, repo: str, token: str) -> None:
-    """Ensure all autoswe:* labels exist in the repo."""
-    existing = gh_get_all(f"/repos/{owner}/{repo}/labels", token)
-    existing_names = {lb["name"] for lb in existing}
-    for name, props in AUTOSWE_LABELS.items():
-        if name not in existing_names:
-            gh_post(f"/repos/{owner}/{repo}/labels", token, {
-                "name": name, "color": props["color"], "description": props["description"]
-            })
-            log(f"[LABEL] Created {name} in {owner}/{repo}")
-
-
-def _set_autoswe_status(owner: str, repo: str, issue_number: int, status_label: str, token: str) -> None:
-    """Set autoSWE status label, preserving non-status labels."""
-    _validate_status(status_label)
-    current = gh_get(f"/repos/{owner}/{repo}/issues/{issue_number}/labels", token)
-    non_status = [lb["name"] for lb in current if not lb["name"].startswith(_PREFIX)]
-    new_labels = [*non_status, status_label]
-    gh_put(f"/repos/{owner}/{repo}/issues/{issue_number}/labels", token, {"labels": new_labels})
-    log(f"[LABEL] {owner}/{repo}#{issue_number} -> {status_label}")
-
-
-def _get_autoswe_status(labels: list):
-    """Extract current status from labels list."""
-    for label in labels:
-        name = label if isinstance(label, str) else label.get("name", "")
-        if name.startswith(_PREFIX):
-            return name.replace(_PREFIX, "")
-    return None
 
 
 _VERDICT_RE = re.compile(r"#{1,6}\s*Verdict\b(.*?)(?:\n#{1,6}\s|\Z)", re.IGNORECASE | re.DOTALL)

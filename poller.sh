@@ -21,7 +21,13 @@ LOCKFILE="/tmp/autoswe.lock"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export AUTOSWE_DIR="${AUTOSWE_DIR:-$SCRIPT_DIR}"
 AUTOSWE_PY="$AUTOSWE_DIR/autoswe.py"
-PYTHON="${PYTHON:-python3}"
+if [ -z "${PYTHON:-}" ]; then
+    if [ -x "$AUTOSWE_DIR/.venv/bin/python" ]; then
+        PYTHON="$AUTOSWE_DIR/.venv/bin/python"
+    else
+        PYTHON="python3"
+    fi
+fi
 
 ts() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 

@@ -17,7 +17,6 @@ from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.backends.codex import (
     _BYPASS_APPROVALS_AND_SANDBOX,
     _BYPASS_ENV_VAR,
-    _MAX_STREAM_BYTES,
     CodexBackend,
     _bypass_approvals,
     _CodexAccumulator,
@@ -448,6 +447,16 @@ def test_parse_jsonl_line_non_json_ignored():
     assert not acc.text_chunks
 
 
+@pytest.mark.parametrize("line", ["123", "[]", '"hi"', "null", "true"])
+def test_parse_jsonl_line_non_dict_json_ignored(line):
+    """Valid JSON lines that are not objects are skipped without crashing."""
+    acc = _CodexAccumulator()
+    _parse_jsonl_line(line, acc=acc, callback=None)
+    assert not acc.text_chunks
+    assert not acc.session_id
+    assert not acc.turn_failed
+
+
 def test_parse_jsonl_line_turn_failed_sets_flag():
     """turn.failed sets turn_failed flag for downstream subtype logic."""
     acc = _CodexAccumulator()
@@ -802,7 +811,7 @@ def test_codex_run_calls_with_correct_flags(monkeypatch):
 
     cmd = _get_cmd(asyncio.run(_run()))
 
-    assert "codex" in cmd
+    assert any(Path(arg).stem.lower() == "codex" for arg in cmd[:3])
     assert "exec" in cmd
     assert "--json" in cmd
     # Without an API key, --ignore-user-config is absent (use local codex config)
@@ -2141,7 +2150,7 @@ def test_codex_stream_limit_stderr_truncates(monkeypatch):
     async def _run():
         mock_exec = AsyncMock(return_value=proc)
         with patch("asyncio.create_subprocess_exec", mock_exec):
-            monkeypatch.setattr(codex_mod, "_MAX_STREAM_BYTES", small_limit)
+            monkeypatch.setattr(codex_mod, "_MAX_STDERR_BYTES", small_limit)
             return await _run_backend(backend, spec)
 
     result = asyncio.run(_run())
@@ -2252,7 +2261,33 @@ def test_codex_spawn_passes_stream_reader_limit(monkeypatch):
     assert mock_exec.call_count == 1
     # limit is a kwarg to create_subprocess_exec, so it lands in call_args.kwargs
     # (not in the *cmd spread positional args).
-    assert mock_exec.call_args.kwargs.get("limit") == _MAX_STREAM_BYTES + 1
+    from autoswe.harness.backends import codex as codex_mod
+
+    assert mock_exec.call_args.kwargs.get("limit") == codex_mod._MAX_LINE_BYTES + 1
+
+
+def test_codex_delta_fallback_capped_at_max_delta_chars(monkeypatch):
+    """Per-item agent message delta fallback is list-backed and capped at _MAX_DELTA_CHARS."""
+    from autoswe.harness.backends import codex as codex_mod
+
+    monkeypatch.setattr(codex_mod, "_MAX_DELTA_CHARS", 100)
+    acc = codex_mod._CodexAccumulator()
+    for _ in range(5):
+        codex_mod._parse_jsonl_line(
+            json.dumps({"type": "item/agentMessage/delta", "itemId": "m1", "delta": "y" * 40}),
+            acc=acc,
+            callback=None,
+        )
+    assert acc._agent_delta_chars["m1"] == 100
+    assert len("".join(acc._agent_delta_by_id["m1"])) == 100
+    codex_mod._parse_jsonl_line(
+        json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": ""}}),
+        acc=acc,
+        callback=None,
+    )
+    assert "m1" not in acc._agent_delta_by_id
+    assert "m1" not in acc._agent_delta_chars
+    assert len(acc.text_chunks[-1]) == 100
 
 
 def test_codex_large_unicode_jsonl_line_parses_successfully():
@@ -2513,3 +2548,99 @@ def test_codex_live_smoke_fresh_and_resume(tmp_path):
     assert any(keyword in combined_text for keyword in ("hello", "ask", "sentence")), (
         f"Resume should carry context from first turn. Got: {resume_result.text[:200]}"
     )
+
+
+# ---------- Executable resolution & CancelledError cleanup (1.7) ----------
+
+
+def test_resolve_codex_executable_explicit_cli_path():
+    """Explicit cli_path wins over PATH lookup."""
+    path, prefix = _codex_mod._resolve_codex_executable("/opt/codex/bin/codex")
+    assert path == "/opt/codex/bin/codex"
+    assert prefix == []
+
+
+def test_resolve_codex_executable_windows_cmd_shim(monkeypatch):
+    """On native Windows a .cmd shim is invoked through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    path, prefix = _codex_mod._resolve_codex_executable(r"C:\npm\codex.cmd")
+    assert path == r"C:\npm\codex.cmd"
+    assert prefix == ["cmd", "/c"]
+
+
+def test_resolve_codex_executable_windows_bat_shim(monkeypatch):
+    """On native Windows a .bat shim is invoked through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    path, prefix = _codex_mod._resolve_codex_executable(r"C:\npm\codex.BAT")
+    assert path == r"C:\npm\codex.BAT"
+    assert prefix == ["cmd", "/c"]
+
+
+def test_resolve_codex_executable_posix_no_prefix(monkeypatch):
+    """On POSIX a .cmd-suffixed path is not routed through cmd /c."""
+    monkeypatch.setattr(_codex_mod.os, "name", "posix")
+    path, prefix = _codex_mod._resolve_codex_executable("/opt/codex/codex.cmd")
+    assert path == "/opt/codex/codex.cmd"
+    assert prefix == []
+
+
+def test_codex_probe_uses_resolved_executable(monkeypatch):
+    """_probe_output_last_message_support routes through _resolve_codex_executable."""
+    monkeypatch.setattr(_codex_mod, "_OUTPUT_LAST_MESSAGE_SUPPORTED", None)
+    monkeypatch.setattr(_codex_mod.os, "name", "nt")
+    monkeypatch.setattr(_codex_mod.shutil, "which", lambda _name: r"C:\npm\codex.cmd")
+    mock_run = Mock(return_value=Mock(stdout="--output-last-message", stderr=""))
+    monkeypatch.setattr(_codex_mod.subprocess, "run", mock_run)
+
+    assert _probe_output_last_message_support() is True
+    assert mock_run.call_args[0][0] == ["cmd", "/c", r"C:\npm\codex.cmd", "exec", "--help"]
+
+
+def test_codex_cancelled_error_kills_and_reaps_process_tree():
+    """CancelledError kills the process tree and waits before re-raising."""
+    backend = CodexBackend()
+    spec = RunSpec(model="gpt-5.6-terra", prompt="Fix", cwd="/tmp", mode="read_write")
+    proc = _MockProcess(stdout="", returncode=0, pid=4242)
+    wait_mock = AsyncMock(return_value=-15)
+    proc.wait = wait_mock
+    kill_tree_mock = AsyncMock()
+
+    async def _slow_readline():
+        await asyncio.sleep(10)
+        return b""
+
+    proc.stdout.readline = _slow_readline
+
+    async def _run():
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch.object(_codex_mod, "kill_tree", kill_tree_mock),
+        ):
+            task = asyncio.create_task(_run_backend(backend, spec))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+    kill_tree_mock.assert_awaited_once_with(proc)
+    wait_mock.assert_awaited()
+
+
+def test_codex_run_unawaited_coroutine_does_not_allocate_temp_file(monkeypatch):
+    """Closing CodexBackend.run() coroutine before awaiting allocates no temp file."""
+    calls: list[tuple] = []
+    real_mkstemp = _codex_mod.tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(_codex_mod.tempfile, "mkstemp", spy_mkstemp)
+    backend = CodexBackend()
+    spec = RunSpec(model="gpt-5.6-terra", prompt="Fix", cwd="/tmp", mode="read_write")
+
+    coro = backend.run(spec)
+    coro.close()
+
+    assert calls == []

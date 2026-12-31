@@ -33,7 +33,7 @@ _PIN = "2022-11-28"
 # in ``autoswe/tracking/api.py``. The *inline* comment server still makes its own
 # calls (PR review-comment endpoints have no tracker equivalent) and stays.
 _CALL_SITE_SOURCES = [
-    REPO_ROOT / "autoswe" / "tracking" / "api.py",
+    REPO_ROOT / "autoswe" / "providers" / "github" / "api.py",
     REPO_ROOT / "autoswe" / "commands" / "setup.py",
     REPO_ROOT / "mcp_servers" / "autoswe_inline_comment_server.py",
 ]

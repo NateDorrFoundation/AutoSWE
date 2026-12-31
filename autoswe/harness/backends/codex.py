@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -54,16 +55,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.harness.backends._common import (
+    MAX_DELTA_CHARS as _MAX_DELTA_CHARS,
+)
+from autoswe.harness.backends._common import (
+    MAX_LINE_BYTES as _MAX_LINE_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STDERR_BYTES as _MAX_STDERR_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STREAM_BYTES as _MAX_STREAM_BYTES,
+)
+from autoswe.harness.backends._common import (
+    fire_delta_progress as _common_fire_delta_progress,
+)
+from autoswe.harness.backends._common import (
+    resolve_cli_path,
+    resolve_windows_shim,
+)
 from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import CLAUDE_COMMENT_TOOL_NAMES, RunResult, RunSpec
 from autoswe.harness.backends.codex_pricing import estimate_cost
 
-# Max bytes allowed on stdout/stderr pipes before we truncate and
-# flag the turn as failed.  Prevents pipe-buffer deadlock (~64KB on
-# Linux) and unbounded memory growth when the child process produces
-# pathological output.
-_MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
 _dbg = get_debug_logger()
 
 # Whether the installed Codex CLI supports --output-last-message.
@@ -78,6 +93,19 @@ _dbg = get_debug_logger()
 # case, not a hard error. A floor would permanently pin users to a CLI
 # version; a probe self-heals when the user upgrades.
 _OUTPUT_LAST_MESSAGE_SUPPORTED: bool | None = None
+
+
+def _resolve_codex_executable(cli_path: str | None = None) -> tuple[str, list[str]]:
+    """Resolve the codex executable path.
+
+    Precedence: *cli_path* (explicit profile path) → ``shutil.which("codex")``
+    → bare ``"codex"``. On native Windows a ``.cmd``/``.bat`` shim is invoked
+    through ``cmd /c`` because CreateProcess cannot run shims directly.
+    """
+    path = (cli_path or "").strip()
+    if not path:
+        path = shutil.which("codex") or "codex"
+    return resolve_windows_shim(path)
 
 
 def _probe_output_last_message_support() -> bool:
@@ -96,8 +124,9 @@ def _probe_output_last_message_support() -> bool:
     if _OUTPUT_LAST_MESSAGE_SUPPORTED is not None:
         return _OUTPUT_LAST_MESSAGE_SUPPORTED
     try:
+        codex_path, prefix_args = _resolve_codex_executable()
         result = subprocess.run(
-            ["codex", "exec", "--help"],
+            [*prefix_args, codex_path, "exec", "--help"],
             capture_output=True, text=True, timeout=10,
         )
         # Help text is emitted on stdout; some CLIs also echo to stderr.
@@ -135,7 +164,10 @@ class _CodexAccumulator:
     plan_text: str | None = None
     # Per-item-id streaming agent-message text (item/agentMessage/delta).
     # Used only as a fallback when the item.completed carries empty text.
-    _agent_delta_by_id: dict[str, str] = field(default_factory=dict)
+    # Stored as chunk lists (avoids quadratic str +=) and capped per item at
+    # _MAX_DELTA_CHARS.
+    _agent_delta_by_id: dict[str, list[str]] = field(default_factory=dict)
+    _agent_delta_chars: dict[str, int] = field(default_factory=dict)
     # Per-item-id cumulative character position streamed so far (delta progress
     # throttling; see _fire_delta_progress).
     _delta_streamed: dict[str, int] = field(default_factory=dict)
@@ -237,6 +269,9 @@ def _parse_jsonl_line(
         # Non-JSON line (stderr leak, progress) — skip
         return
 
+    if not isinstance(event, dict):
+        return
+
     etype = _norm_event_type(event.get("type", ""))
 
     if etype == "thread.started":
@@ -281,9 +316,12 @@ def _parse_jsonl_line(
             # final item may not exactly equal the concatenated deltas).
             text = item.get("text", "") or ""
             if not text and item_id:
-                text = acc._agent_delta_by_id.pop(item_id, "")
+                chunks = acc._agent_delta_by_id.pop(item_id, None)
+                acc._agent_delta_chars.pop(item_id, None)
+                text = "".join(chunks) if chunks else ""
             else:
                 acc._agent_delta_by_id.pop(item_id, None)
+                acc._agent_delta_chars.pop(item_id, None)
             if text:
                 acc.text_chunks.append(text)
                 if callback:
@@ -326,7 +364,12 @@ def _parse_jsonl_line(
         item_id = _delta_item_id(event)
         delta = _delta_payload(event)
         if delta and item_id:
-            acc._agent_delta_by_id[item_id] = acc._agent_delta_by_id.get(item_id, "") + delta
+            used = acc._agent_delta_chars.get(item_id, 0)
+            remaining = _MAX_DELTA_CHARS - used
+            if remaining > 0:
+                chunk = delta[:remaining]
+                acc._agent_delta_by_id.setdefault(item_id, []).append(chunk)
+                acc._agent_delta_chars[item_id] = used + len(chunk)
 
     elif etype == "item.plan.delta":
         # Plan text stream — progress only, no RunResult impact.
@@ -432,19 +475,9 @@ def _fire_delta_progress(acc: _CodexAccumulator, callback, event: dict, prefix: 
     delta = _delta_payload(event)
     if not delta:
         return
-    # Throttle on cumulative growth: re-fire once ~80 chars have streamed
-    # since the last progress line for this item.  Track two positions:
-    #   _delta_streamed — total chars streamed so far (running total)
-    #   _delta_fired_at — the streamed position at which progress last fired
-    # Firing when (streamed - fired_at) >= 80 means small deltas (the common
-    # case) still surface progress as they accumulate, instead of only when a
-    # single delta happens to be >= 80 chars.
-    streamed = acc._delta_streamed.get(item_id, 0) + len(delta)
-    acc._delta_streamed[item_id] = streamed
-    fired_at = acc._delta_fired_at.get(item_id, -1)
-    if fired_at < 0 or streamed - fired_at >= 80:
-        acc._delta_fired_at[item_id] = streamed
-        callback(f"{prefix}{delta[:120]}")
+    _common_fire_delta_progress(
+        acc._delta_streamed, acc._delta_fired_at, callback, item_id, delta, prefix=prefix
+    )
 
 
 def _read_last_message_file(path: str) -> str | None:
@@ -530,26 +563,27 @@ class CodexBackend:
         fires with live updates while the Codex CLI is running.  The runner
         wraps this in ``asyncio.wait_for`` for timeouts.
         """
-        # Allocate a per-run scratch file for the assistant's final message
-        # (written by codex via ``--output-last-message``).  mkstemp gives a
-        # unique, user-controlled path (no injection) and the file is removed
-        # in the finally so nothing leaks under load.  Close the fd immediately:
-        # codex — not us — writes to the file.
-        last_message_fd, last_message_path = tempfile.mkstemp(
-            prefix="autoswe-codex-lastmsg-", suffix=".txt"
-        )
-        os.close(last_message_fd)
-
         async def _wrapped() -> RunResult:
+            # Allocate a per-run scratch file for the assistant's final message
+            # (written by codex via ``--output-last-message``).  Allocated
+            # inside ``_wrapped`` so closing/cancelling the coroutine before
+            # it runs never leaks a temp file.  Close the fd immediately:
+            # codex — not us — writes to the file.
+            last_message_path: str | None = None
             try:
+                last_message_fd, last_message_path = tempfile.mkstemp(
+                    prefix="autoswe-codex-lastmsg-", suffix=".txt"
+                )
+                os.close(last_message_fd)
                 return await self._run_async(spec, last_message_path)
             finally:
-                try:
-                    os.unlink(last_message_path)
-                except OSError:
-                    # Best-effort cleanup: a stray temp file is harmless and the
-                    # OS reclaims it; never let cleanup break the run result.
-                    pass
+                if last_message_path is not None:
+                    try:
+                        os.unlink(last_message_path)
+                    except OSError:
+                        # Best-effort cleanup: a stray temp file is harmless and the
+                        # OS reclaims it; never let cleanup break the run result.
+                        pass
 
         return _wrapped()
 
@@ -586,7 +620,8 @@ class CodexBackend:
         bypass = _bypass_approvals(harness_cfg)
 
         # Build the command
-        cmd: list[str] = ["codex", "exec"]
+        codex_path, prefix_args = _resolve_codex_executable(resolve_cli_path(spec, harness_cfg))
+        cmd: list[str] = [*prefix_args, codex_path, "exec"]
 
         # --- Resume mode has a different flag set than exec ---
         # Verified against `codex exec resume --help`:
@@ -683,10 +718,10 @@ class CodexBackend:
                 # Default is 64 KiB: a single JSONL line larger than that makes
                 # readline() raise ValueError, which is not in retryable
                 # exceptions (TimeoutError/OSError) and would crash the poller.
-                # Raise it past _MAX_STREAM_BYTES so any line the byte budget
-                # allows is readable; the residual case (line > limit) is
+                # Raise it past _MAX_LINE_BYTES so any line within the single-line
+                # budget is readable; the residual case (line > limit) is
                 # caught in read_stdout_jsonl below.
-                limit=_MAX_STREAM_BYTES + 1,
+                limit=_MAX_LINE_BYTES + 1,
             )
         except FileNotFoundError as e:
             raise RuntimeError(
@@ -720,7 +755,7 @@ class CodexBackend:
                 log(f"[CODEX] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
 
         async def read_stderr() -> bytes:
-            """Collect stderr output in chunks, bounded by _MAX_STREAM_BYTES.
+            """Collect stderr output in chunks, bounded by _MAX_STDERR_BYTES.
 
             After the limit is hit, the pipe is drained (discarding data) so the
             child process does not block on a full pipe buffer.
@@ -734,8 +769,8 @@ class CodexBackend:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
-                if total_bytes > _MAX_STREAM_BYTES:
-                    log(f"[CODEX] stderr exceeded {_MAX_STREAM_BYTES} bytes — truncating")
+                if total_bytes > _MAX_STDERR_BYTES:
+                    log(f"[CODEX] stderr exceeded {_MAX_STDERR_BYTES} bytes — truncating")
                     # Drain remaining data without accumulating to prevent deadlock
                     while True:
                         leftover = await process.stderr.read(64 * 1024)
@@ -754,8 +789,8 @@ class CodexBackend:
             on a full pipe buffer.
 
             Also guards the StreamReader limit: the process is spawned with
-            ``limit=_MAX_STREAM_BYTES + 1`` so any line the byte budget
-            allows is readable.  If a single line still exceeds the limit,
+            ``limit=_MAX_LINE_BYTES + 1`` so any line within the single-line
+            budget is readable.  If a single line still exceeds the limit,
             ``readline()`` raises ``ValueError``; we flag the turn failed and
             drain (discarding data) so the child does not block — the run
             surfaces as a backend error (subtype='error'), never a poller
@@ -769,14 +804,14 @@ class CodexBackend:
                         raw = await process.stdout.readline()
                     except ValueError:
                         # A single JSONL line exceeded the StreamReader limit
-                        # (limit=_MAX_STREAM_BYTES + 1).  Fail the turn, drain
+                        # (limit=_MAX_LINE_BYTES + 1).  Fail the turn, drain
                         # the rest so the child does not block, and let the
                         # returncode/turn_failed path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
                         log(
                             f"[CODEX] single JSONL line exceeded the StreamReader limit "
-                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                            f"({_MAX_LINE_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
                         )
                         acc.turn_failed = True
                         # Use read() not readline() — if the child writes
@@ -834,6 +869,11 @@ class CodexBackend:
             await kill_tree(process)
             await process.wait()
             log(f"[CODEX] timeout after {spec.timeout}s — killed process tree")
+            raise
+        except asyncio.CancelledError:
+            await kill_tree(process)
+            await process.wait()
+            log("[CODEX] cancelled — killed process tree")
             raise
 
         # Reap the process so `returncode` is set. On the Windows proactor

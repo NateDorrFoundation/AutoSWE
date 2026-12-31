@@ -43,6 +43,8 @@ def slug_to_filename(slug: str) -> str:
     - `:` → `_` (e.g. ``ado:org_proj_repo_70`` → ``ado_org_proj_repo_70``)
     - `/` → `_` (e.g. ``ado:natedorr_testProject/testProject_70`` →
                   ``ado_natedorr_testProject_testProject_70``)
+    - `\\` → `_` (Windows path separator / traversal)
+    - `..` → `_` (parent-directory traversal)
 
     GitHub slugs (``gh:...``) only contain the leading colon, so they become
     ``gh__owner_repo_N``. Azure slugs may also contain slashes in the owner
@@ -50,4 +52,4 @@ def slug_to_filename(slug: str) -> str:
 
     This is the inverse-safe counterpart for PID, .done, and log file names.
     """
-    return slug.replace(":", "_").replace("/", "_")
+    return slug.replace(":", "_").replace("/", "_").replace("\\", "_").replace("..", "_")

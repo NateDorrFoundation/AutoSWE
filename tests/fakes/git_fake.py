@@ -101,7 +101,7 @@ class GitFake:
     def commit_and_push(self, wt: Path, owner: str, repo: str, issue_num: int,
                         msg: str, base_branch: str = "main",
                         provider: str = "github", *, before_sha: str | None = None,
-                        cfg: dict | None = None) -> dict:
+                        cfg: dict | None = None, token: str = "") -> dict:
         self.calls.append({"func": "commit_and_push", "wt": str(wt), "owner": owner,
                            "repo": repo, "issue_num": issue_num, "msg": msg,
                            "base_branch": base_branch, "provider": provider,
@@ -115,10 +115,13 @@ class GitFake:
         return result
 
     def sync_branch(self, wt: Path, owner: str, repo: str, issue_num: int,
-                    base_branch: str = "main", provider: str = "github", cfg: dict | None = None) -> dict:
+                    base_branch: str = "main", provider: str = "github",
+                    cfg: dict | None = None, token: str = "",
+                    *, reset_to_remote: bool = True) -> dict:
         self.calls.append({"func": "sync_branch", "wt": str(wt), "owner": owner,
                            "repo": repo, "issue_num": issue_num,
-                           "base_branch": base_branch, "provider": provider})
+                           "base_branch": base_branch, "provider": provider,
+                           "reset_to_remote": reset_to_remote})
         result = (self._scripted_sync[self._sync_index]
                   if self._sync_index < len(self._scripted_sync)
                   else {"synced": True, "conflict": False,
@@ -131,7 +134,15 @@ class GitFake:
         self.calls.append({"func": "get_merge_conflict_files", "wt": str(wt)})
         return []
 
-    def fetch_prune(self, main: Path) -> None:
+    def fetch_prune(
+        self,
+        main: Path,
+        *,
+        owner: str = "",
+        repo: str = "",
+        token: str = "",
+        provider: str = "github",
+    ) -> None:
         self.calls.append({"func": "fetch_prune", "main": str(main)})
 
     def remote_branch_exists(self, main: Path, branch: str) -> bool:

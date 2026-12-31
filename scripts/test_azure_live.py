@@ -92,7 +92,7 @@ def _repo_detail():
 def _profile():
     # Use the work item endpoint to get the authenticated user (VSSPS requires OAuth, not PAT)
     tracker = AzureTracker(REPO_CFG)
-    user = tracker.authenticated_user(REPO_CFG)
+    user = tracker.authenticated_user()
     assert user
     print(f"    Authenticated as: {user}")
 
@@ -188,49 +188,49 @@ tracker = AzureTracker(REPO_CFG)
 
 
 def _tracker_list():
-    issues = tracker.list_open_issues(REPO_CFG)
+    issues = tracker.list_open_issues()
     assert len(issues) > 0
     assert issues[0].number is not None
 
 
 def _tracker_fetch():
-    issue = tracker.fetch_issue(REPO_CFG, 1)
+    issue = tracker.fetch_issue(1)
     assert issue.number == 1
     assert issue.title is not None
 
 
 def _tracker_comments():
-    comments = tracker.fetch_comments(REPO_CFG, 1)
+    comments = tracker.fetch_comments(1)
     assert len(comments) > 0
     assert comments[0].body is not None
 
 
 def _tracker_status():
-    issue = tracker.fetch_issue(REPO_CFG, 1)
+    issue = tracker.fetch_issue(1)
     status = tracker.get_status(issue)
     assert status is not None
 
 
 def _tracker_create():
-    wid = tracker.create_issue(REPO_CFG, "API Test Issue", "Test body")
+    wid = tracker.create_issue("API Test Issue", "Test body")
     assert wid is not None
     return wid
 
 
 def _tracker_post_comment():
-    tracker.post_comment(REPO_CFG, 1, "Test comment from autoSWE API test")
+    tracker.post_comment(1, "Test comment from autoSWE API test")
 
 
 def _tracker_set_status_pending():
-    tracker.set_status(REPO_CFG, 1, "pending")
+    tracker.set_status(1, "pending")
 
 
 def _tracker_set_status_dispatched():
-    tracker.set_status(REPO_CFG, 1, "dispatched")
+    tracker.set_status(1, "dispatched")
 
 
 def _tracker_set_status_done():
-    tracker.set_status(REPO_CFG, 1, "done")
+    tracker.set_status(1, "done")
 
 
 run("tracker: list open issues", _tracker_list)
@@ -252,7 +252,7 @@ vcs = AzureVCS(REPO_CFG)
 
 
 def _vcs_clone():
-    url = vcs.clone_url(REPO_CFG)
+    url = vcs.clone_url()
     assert urlparse(url).hostname.endswith("dev.azure.com")
     assert (urlparse(url).password or "").startswith(PAT[:20])
 
@@ -262,14 +262,14 @@ def _vcs_branch():
 
 
 def _vcs_find_none():
-    assert vcs.find_existing_pr(REPO_CFG, "nonexistent-branch") is None
+    assert vcs.find_existing_pr("nonexistent-branch") is None
 
 
 def _vcs_pr_roundtrip():
     """Open a PR, verify it exists, then close it."""
     branch = f"autoswe/test-api-{_passed}"
     try:
-        pr = vcs.open_pull_request(REPO_CFG, branch, "main", "API Test PR", "Test body")
+        pr = vcs.open_pull_request(branch, "main", "API Test PR", "Test body")
     except RuntimeError as e:
         # Tolerate a *create* failure only (e.g. TF401398: no commits in
         # common in a bare test project). Find/close failures must surface,
@@ -278,7 +278,7 @@ def _vcs_pr_roundtrip():
         return None
     assert pr.number is not None
     assert urlparse(pr.url).hostname.endswith("dev.azure.com")
-    found = vcs.find_existing_pr(REPO_CFG, branch)
+    found = vcs.find_existing_pr(branch)
     assert found is not None
     assert found.number == pr.number
     # close the PR
@@ -323,30 +323,30 @@ factory_tracker = get_tracker(REPO_CFG)
 
 
 def _sync_list():
-    issues = factory_tracker.list_open_issues(REPO_CFG)
+    issues = factory_tracker.list_open_issues()
     assert len(issues) > 0
 
 
 def _sync_fetch():
-    issue = factory_tracker.fetch_issue(REPO_CFG, 1)
+    issue = factory_tracker.fetch_issue(1)
     assert issue.title
 
 
 def _sync_comments():
-    comments = factory_tracker.fetch_comments(REPO_CFG, 1)
+    comments = factory_tracker.fetch_comments(1)
     assert len(comments) > 0
 
 
 def _sync_status():
-    factory_tracker.set_status(REPO_CFG, 1, "pending")
+    factory_tracker.set_status(1, "pending")
 
 
 def _sync_comment():
-    factory_tracker.post_comment(REPO_CFG, 1, "Test comment from sync debug")
+    factory_tracker.post_comment(1, "Test comment from sync debug")
 
 
 def _sync_assign():
-    factory_tracker.assign_to_user(REPO_CFG, 1, None)
+    factory_tracker.assign_to_user(1, None)
 
 
 run("sync: list open issues", _sync_list)

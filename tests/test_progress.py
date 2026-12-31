@@ -15,7 +15,7 @@ def test_progress_create_posts_comment(github_fake):
     })
 
     # Patch the fake into the API module
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original = api_mod._gh_request
     api_mod._gh_request = github_fake.handle_request
 
@@ -280,6 +280,31 @@ def test_progress_flush_fallback_updates_comment_id():
     assert tracker.updates[-1]["id"] == 101
 
 
+def test_progress_flush_fallback_records_bot_comment_id():
+    """When update_comment fails and falls back to post_comment, record the
+    returned comment ID in task['bot_comment_ids'] without duplicates."""
+    from autoswe.tracking.progress import ProgressComment
+
+    class FallingBackTracker:
+        def post_comment(self, issue_num, body):
+            return 202
+
+        def update_comment(self, issue_num, comment_id, body):
+            raise RuntimeError("API down")
+
+    task = {"bot_comment_ids": [100]}
+    progress = ProgressComment(FallingBackTracker(), {}, 1, task=task)
+    progress._comment_id = 100
+
+    progress._flush("Step 1", force=True)
+    assert progress.comment_id == 202
+    assert task["bot_comment_ids"] == [100, 202]
+
+    # Trigger fallback returning the same ID — must not duplicate
+    progress._flush("Step 2", force=True)
+    assert task["bot_comment_ids"] == [100, 202]
+
+
 def test_progress_flush_fallback_no_new_id():
     """When update_comment fails and post_comment returns None, _comment_id
     is unchanged (no crash). Directly exercises _flush() to test the fallback
@@ -401,7 +426,7 @@ def test_github_tracker_update_comment():
         patched.append({"path": path, "body": body})
         return {}
 
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original_patch = api_mod.gh_patch
     api_mod.gh_patch = fake_patch
 
@@ -521,7 +546,7 @@ def test_github_tracker_post_comment_returns_id():
         posted.append({"path": path, "body": body})
         return {"id": 42, "body": body.get("body", "")}
 
-    import autoswe.tracking.api as api_mod
+    import autoswe.providers.github.api as api_mod
     original_post = api_mod.gh_post
     api_mod.gh_post = fake_post
 

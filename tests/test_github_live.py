@@ -166,8 +166,8 @@ class TestLiveLifecycle:
         assert result is None or isinstance(result, tuple)
 
     def test_get_autoswe_status_from_real_labels(self, live_token):
+        from autoswe.providers.github.labels import _get_autoswe_status
         from autoswe.tracking.api import gh_get
-        from autoswe.tracking.labels import _get_autoswe_status
         labels = gh_get("/repos/natedorr/autoswe/issues/1/labels", live_token)
         status = _get_autoswe_status(labels)
         assert status in (None, "done", "pending", "failed", "dispatched",

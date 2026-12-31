@@ -358,6 +358,8 @@ def _run_fix_session(
                 return rescue
         return HandlerResult(
             f"FAILED: agent ended with subtype={run_result.subtype}",
+            cost_usd=run_result.cost_usd,
+            duration_seconds=run_result.duration_seconds,
             session_id=run_result.session_id,
         )
 
@@ -544,7 +546,7 @@ def resume_fix(task: dict, user_text: str, repo_cfg: dict, cfg: dict, *, progres
     ff_branch = get_vcs(
         {"owner": owner, "repo": repo, "token": "", "provider": provider}
     ).branch_name(issue_num)
-    fast_forward_worktree(wt, ff_branch)
+    fast_forward_worktree(wt, ff_branch, owner=owner, repo=repo, token=token, provider=provider)
 
     # Name the question tool the way this backend's adapter exposes it
     # (Phase 3 pattern, mirroring planner.resume_plan): pi/codex have no
@@ -652,7 +654,7 @@ def _finalize_fix(
     log(f"[FIX] {task['id']} committing subject={subject!r}")
     dbg.debug("FIX: committing with subject=%r", subject)
     try:
-        commit_result = commit_and_push(wt, owner, repo, issue_num, commit_msg, base_branch, provider, before_sha=before_sha, cfg=cfg)
+        commit_result = commit_and_push(wt, owner, repo, issue_num, commit_msg, base_branch, provider, before_sha=before_sha, cfg=cfg, token=token)
     except Exception as e:  # Commit/push boundary — any provider or git error surfaces to the task result.
         dbg.error("_finalize_fix: commit/push failed: %s", e, exc_info=True)
         return HandlerResult(f"FAILED: commit/push error: {e}")

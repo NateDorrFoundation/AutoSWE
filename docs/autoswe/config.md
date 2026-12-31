@@ -68,7 +68,7 @@ or if the value documented here stops matching the constant.
 
 ## `config/autoswe.env` (gitignored, copy from `autoswe.env.example`)
 
-Loaded by `core/config.py:load_config()`. Env vars take precedence over file values; file values override defaults.
+Loaded by `core/config.py:load_config()`. Values in `config/autoswe.env` override process environment variables, which override hardcoded defaults.
 
 | Key | Default | Description |
 |-----|---------|-------------|

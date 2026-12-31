@@ -433,7 +433,8 @@ class TestAntigravityFakeCalls:
         assert call["effort"] == "high"
         assert call["agent"] == "default"
         assert call["sandbox"] is True
-        assert call["log_file"].startswith("/tmp/agylogs/")
+        assert Path(call["log_file"]).parent == Path("/tmp/agylogs")
+        assert call["log_file"].endswith(".log")
 
     def test_skip_permissions_off(self):
         """skip_permissions=False drops the --dangerously-skip-permissions flag."""

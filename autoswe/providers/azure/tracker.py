@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import html
-import re
 import time
 from html.parser import HTMLParser
 
@@ -48,6 +47,11 @@ _BATCH_CHUNK_SIZE = 100
 _RELATIONS_CACHE_TTL = 24 * 60 * 60
 
 
+def _wiql_escape(value: str) -> str:
+    """Escape single quotes for interpolation into a WIQL string literal."""
+    return value.replace("'", "''")
+
+
 def _evict_stale_relations(cache: dict[int, tuple[float, list]]) -> None:
     """Drop ``_relations_cache`` entries older than ``_RELATIONS_CACHE_TTL``.
 
@@ -75,7 +79,9 @@ def _is_bot_comment(body: str) -> bool:
     return any(pattern in body for pattern in _BOT_CONTENT_PATTERNS)
 
 
-_AUTOSWE_TAG_RE = re.compile(r"</?AUTOSWE_\w+>")
+_BLOCK_TAGS = frozenset({
+    "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre",
+})
 
 
 class _StripHTML(HTMLParser):
@@ -84,25 +90,37 @@ class _StripHTML(HTMLParser):
     Strips standard HTML tags (``<p>``, ``<br>``, ``<b>``, etc.) while
     preserving custom autoSWE tags like ``<AUTOSWE_PLAN>`` and
     ``<AUTOSWE_QUESTIONS>`` that the orchestrator uses for parsing.
+    Emits ``\\n`` for ``<br>`` and closing block-level tags so line-start
+    slash commands stay on separate lines.
     """
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=False)
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs):
         if tag.upper().startswith("AUTOSWE_"):
             # HTMLParser lowercases tag names; preserve uppercase for autoSWE tags
             self._parts.append(f"<{tag.upper()}>")
+        elif tag == "br":
+            self._parts.append("\n")
 
     def handle_endtag(self, tag: str):
         if tag.upper().startswith("AUTOSWE_"):
             self._parts.append(f"</{tag.upper()}>")
+        elif tag in _BLOCK_TAGS:
+            self._parts.append("\n")
 
     def handle_data(self, data: str):
         self._parts.append(data)
 
+    def handle_entityref(self, name: str):
+        self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str):
+        self._parts.append(f"&#{name};")
+
     def get_text(self) -> str:
-        return "".join(self._parts)
+        return "".join(self._parts).strip()
 
 
 def _strip_html(html: str) -> str:
@@ -138,7 +156,6 @@ class AzureTracker:
         # mirrors AzureVCS. (issue #168 F-06 regression)
         self._pat = repo_cfg.get("pat") or repo_cfg.get("token", "")
         self._authenticated_user: str | None = None
-        self._resolved_repo_id: str | None = None
         # Single source of org/project/repo partition (issue #168 F-08):
         # build_repo_cfg normalises the main path; _normalize_azure_parts
         # covers inline throwaway repo_cfg dicts that skip build_repo_cfg.
@@ -205,12 +222,14 @@ class AzureTracker:
 
     def list_open_issues(self) -> list[NormalizedIssue]:
         """Return all open work items via WIQL + batch expand."""
-        done_states_sql = ",".join(f"'{s}'" for s in self._resolve_done_states())
+        done_states_sql = ",".join(
+            f"'{_wiql_escape(s)}'" for s in self._resolve_done_states()
+        )
         wiql = {
             "query": (
                 "SELECT [System.Id] FROM WorkItems "
                 f"WHERE [System.State] NOT IN ({done_states_sql}) "
-                f"AND [System.TeamProject] = '{self._project}'"
+                f"AND [System.TeamProject] = '{_wiql_escape(self._project)}'"
             ),
         }
         wiql_path = _ado_api_version(
@@ -309,20 +328,16 @@ class AzureTracker:
         cold-start (re-fetch) paths normalize identically. Returns
         ``{"url", "name", "resource_size"}`` dicts in document order.
         """
-        refs: list[dict] = []
-        for rel in relations or []:
-            if not isinstance(rel, dict) or rel.get("rel") != "AttachedFile":
-                continue
-            url = rel.get("url")
-            if not url:
-                continue
-            attrs = rel.get("attributes") or {}
-            refs.append({
-                "url": url,
-                "name": attrs.get("name") or None,
-                "resource_size": attrs.get("resourceSize"),
-            })
-        return refs
+        from autoswe.attachments.azure import discover_azure_attachments
+
+        return [
+            {
+                "url": ref.url,
+                "name": ref.name,
+                "resource_size": ref.resource_size,
+            }
+            for ref in discover_azure_attachments(relations)
+        ]
 
     def fetch_comments(self, issue_number: int) -> list[NormalizedComment]:
         """Fetch all comments on a work item.
@@ -338,12 +353,28 @@ class AzureTracker:
         # stable 7.1 returns HTTP 400 asking for the -preview flag
         # (regression tracked in issue 022). format=Markdown so the `text`
         # field round-trips the stored Markdown.
-        path = (
+        base_path = (
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/"
             f"{issue_number}/comments?format=Markdown&api-version=7.1-preview"
         )
-        raw = ado_get(path, self._pat)
-        comments_raw = raw.get("comments", [])
+        comments_raw: list[dict] = []
+        token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            path = (
+                f"{base_path}&continuationToken={_encode_path_segment(token)}"
+                if token else base_path
+            )
+            raw = ado_get(path, self._pat)
+            page_comments = raw.get("comments", [])
+            if not page_comments:
+                break
+            comments_raw.extend(page_comments)
+            next_token = raw.get("continuationToken")
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            token = next_token
 
         # Resolve the authenticated PAT owner for comparison
         try:
@@ -353,18 +384,20 @@ class AzureTracker:
 
         results = []
         for c in comments_raw:
-            body = html.unescape(c.get("text", "") or "")
+            raw_text = c.get("text", "") or ""
+            # Check bot status before stripping HTML comments (BOT_MARKER is an
+            # HTML comment that _strip_html drops). Strip HTML tags BEFORE
+            # html.unescape so escaped code like &lt;div&gt; is decoded once
+            # and never mistaken for a real HTML tag.
+            is_bot = _is_bot_comment(raw_text) or _is_bot_comment(html.unescape(raw_text))
+            body = html.unescape(_strip_html(raw_text))
             author_raw = c.get("createdBy", {}).get("uniqueName", "")
 
             # Normalize author_login for sync.py compatibility.
             # Azure DevOps strips HTML comments from rendered bodies, so the
             # BOT_MARKER check is augmented with content-based pattern detection.
-            if _is_bot_comment(body):
+            if is_bot:
                 author_login = "BOT"
-                # Bot comments may contain HTML tags from older versions of the
-                # bot that posted via format=Html. Strip them so orchestrator
-                # code sees clean text. BOT_MARKER re-appended below.
-                body = _strip_html(body)
                 # Re-append marker that _strip_html removes (HTMLParser drops
                 # comments).  The marker is needed by is_bot_comment() and
                 # _find_last_bot_comment_ts() in tracking/comments.py.
@@ -382,6 +415,7 @@ class AzureTracker:
                     author_login=author_login,
                     raw_author_login=author_raw,
                     id=c.get("id"),
+                    body_normalized=True,
                 )
             )
         # ADO's comments API returns comments newest-first (descending by id),
@@ -408,15 +442,10 @@ class AzureTracker:
         return self._extract_status(issue.labels)
 
     def authenticated_user(self) -> str:
-        """Return the email of the authenticated PAT owner.
-
-        Primary: ADO Profile API (reliable, no dependency on work item existence).
-        Fallback: work item #1 System.CreatedBy (legacy path).
-        """
+        """Return the email of the authenticated PAT owner via ADO Profile API."""
         if self._authenticated_user is not None:
             return self._authenticated_user
 
-        # Primary: Profile API — works regardless of work item existence
         try:
             me_path = "https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1"
             raw = ado_get(me_path, self._pat)
@@ -429,23 +458,11 @@ class AzureTracker:
                 or raw.get("principalName", "")
                 or raw.get("uniqueName", "")
             )
-            if self._authenticated_user:
-                return self._authenticated_user
-        except RuntimeError:  # Profile API call failed; fall through to workitem fallback.
-            pass
-
-        # Fallback: work item #1 CreatedBy
-        try:
-            path = _ado_api_version(
-                f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/1"
-            )
-            raw = ado_get(path, self._pat)
-            created_by = raw.get("fields", {}).get("System.CreatedBy", {})
-            self._authenticated_user = created_by.get("uniqueName", "")
-        except RuntimeError:  # Work item lookup also failed; leave _authenticated_user as None.
-            pass
-
-        return self._authenticated_user or ""
+            return self._authenticated_user
+        except RuntimeError as e:
+            dbg.debug("authenticated_user: Profile API lookup failed: %s", e)
+            self._authenticated_user = ""
+            return ""
 
     # ---- Write methods (Stage 5) ----
 
@@ -604,13 +621,17 @@ class AzureTracker:
         """Return ``(body, is_bot)`` after provider-specific normalisation.
 
         Azure DevOps wraps rich-text user comments in ``<div>`` tags and stores
-        HTML entities in the body, so decode entities and strip HTML tags
-        (preserving ``<AUTOSWE_*>`` markers). Bot detection is content-based
-        because ADO strips HTML comments from rendered bodies, so the
-        BOT_MARKER alone is not reliable.
+        HTML entities in the body, so strip HTML tags (preserving
+        ``<AUTOSWE_*>`` markers) and decode entities once. Comments already
+        normalised by :meth:`fetch_comments` (``body_normalized=True``) are
+        passed through untouched so escaped code like ``&lt;div&gt;`` is never
+        double-unescaped. Bot detection is content-based because ADO strips
+        HTML comments from rendered bodies, so BOT_MARKER alone is not reliable.
         """
-        body = html.unescape(comment.body or "")
-        body = _strip_html(body)
+        if comment.body_normalized:
+            body = comment.body or ""
+        else:
+            body = html.unescape(_strip_html(comment.body or ""))
         return body, _is_bot_comment(body)
 
     def assign_to_user(self, issue_number: int, login: str | None) -> None:
@@ -701,8 +722,9 @@ class AzureTracker:
         Idempotent: a work item already in a terminal state (per
         ``_resolve_done_states``) is left untouched. A 400 from the PATCH
         (unresolvable state, missing ``System.Reason``, or a process that
-        forbids a direct jump) is reported loudly — once, via a posted
-        comment — rather than retried with a guessed state.
+        forbids a direct jump) posts a bot-marked warning comment and
+        re-raises so callers (e.g. ``ensure_links``) do not treat the close
+        as succeeded.
         """
         path = _ado_api_version(
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/"
@@ -735,9 +757,8 @@ class AzureTracker:
                         issue_number,
                         "autoSWE could not close this work item automatically "
                         f"(state `{target_state}` was rejected). Set `done_state` "
-                        "in repos.json for this repo, or close it manually.",
+                        f"in repos.json for this repo, or close it manually.\n{BOT_MARKER}",
                     )
-                return
             raise
 
     # ---- Internal helpers ----
@@ -766,7 +787,7 @@ class AzureTracker:
             owner=self._org,
             repo=self._project,
             state=state,
-            base_branch="main",
+            base_branch=self._repo_cfg.get("base_branch") or "main",
             labels=labels,
             status=self._extract_status(labels),
             last_updated=fields.get("System.ChangedDate"),

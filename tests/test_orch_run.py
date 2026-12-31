@@ -238,6 +238,7 @@ def test_run_fix_ci_trigger_appends_ci_failures():
     )
 
     fake_vcs = MagicMock()
+    fake_vcs.branch_name.return_value = "autoswe/issue-42"
     fake_vcs.get_ci_failures.return_value = [
         MagicMock(check="build", url="https://x/run/1", excerpt="AssertionError: boom"),
     ]
@@ -254,6 +255,34 @@ def test_run_fix_ci_trigger_appends_ci_failures():
     assert "AssertionError: boom" in guidance_arg
     assert "build" in guidance_arg
     assert "CI failed on the pushed branch." in guidance_arg
+
+
+def test_run_fix_ci_trigger_ignores_plan_branch_for_ci_failures():
+    """plan_branch is the target/base branch (e.g. develop), not the pushed work branch."""
+    world = _make_world(
+        plan_branch="develop",
+        ci=CIStatus(state="failure", head_sha="abc123", failing=["build"]),
+    )
+    action = Action(
+        kind="fix", slug=world.task.slug, trigger="ci",
+        guidance="CI failed on the pushed branch.",
+    )
+
+    fake_vcs = MagicMock()
+    fake_vcs.branch_name.return_value = "autoswe/issue-42"
+    fake_vcs.get_ci_failures.return_value = [
+        MagicMock(check="build", url="https://x/run/1", excerpt="AssertionError: boom"),
+    ]
+
+    with patch("autoswe.providers.factory.get_vcs", return_value=fake_vcs), \
+         patch("autoswe.orch.run._run_fix_with_sync") as mock_fix:
+        mock_fix.return_value = HandlerResult("DONE_SUMMARY\tfixed\tabc123")
+        run(action, world)
+
+    fake_vcs.branch_name.assert_called_once_with(42)
+    fake_vcs.get_ci_failures.assert_called_once_with(
+        "autoswe/issue-42", "abc123", max_chars=4000,
+    )
 
 
 def test_run_fix_ci_trigger_no_failures_leaves_guidance_unchanged():
@@ -1694,6 +1723,8 @@ def _stub_catchup_git(stack: ExitStack, tmp_path: Path, *, behind=3, branches_ex
             "autoswe.orch.run.worktree_mod.worktree_path", return_value=wt)),
         "create_worktree": stack.enter_context(patch(
             "autoswe.orch.run.worktree_mod.create_worktree", return_value=wt)),
+        "reset_clean": stack.enter_context(patch(
+            "autoswe.orch.run.worktree_mod.reset_clean")),
         "sync_branch": stack.enter_context(patch(
             "autoswe.orch.run.worktree_mod.sync_branch",
             return_value=sync or {"synced": True, "conflict": False})),
@@ -1735,6 +1766,7 @@ def test_run_catchup_clean_merge_opens_pr_into_downstream(tmp_path):
     assert result.pr_url == "https://github.com/owner/repo/pull/7"
     mocks["create_worktree"].assert_called_once()
     assert mocks["create_worktree"].call_args[0][3] == "develop"  # cut from downstream
+    mocks["reset_clean"].assert_not_called()
     assert open_pr.call_args.kwargs["target_branch"] == "develop"
     resolve.assert_not_called()
 
@@ -1783,13 +1815,21 @@ def test_run_catchup_rejects_same_upstream_and_downstream(tmp_path):
 
 
 def test_run_catchup_reuses_existing_worktree(tmp_path):
+    order: list[str] = []
     with ExitStack() as stack:
         mocks = _stub_catchup_git(stack, tmp_path, wt_exists=True)
+        mocks["reset_clean"].side_effect = lambda wt, branch: order.append("reset_clean")
+        mocks["sync_branch"].side_effect = lambda *a, **kw: (
+            order.append("sync_branch") or {"synced": True, "conflict": False}
+        )
         stack.enter_context(patch("autoswe.orch.run.ship.open_pr", side_effect=_fake_open_pr))
         result = run(_catchup_action(), _catchup_world())
 
     assert result.done_content.startswith("DONE_SUMMARY")
     mocks["create_worktree"].assert_not_called()
+    mocks["reset_clean"].assert_called_once_with(tmp_path / "wt", "develop")
+    assert mocks["sync_branch"].call_args.kwargs["reset_to_remote"] is False
+    assert order == ["reset_clean", "sync_branch"]
 
 
 def test_run_catchup_conflict_resolved_with_catchup_prompt(tmp_path):

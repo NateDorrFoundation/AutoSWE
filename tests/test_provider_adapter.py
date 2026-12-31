@@ -520,10 +520,12 @@ def _now() -> datetime:
 
 def test_read_ci_eligible_and_due_calls_api_and_caches():
     vcs = MagicMock()
+    vcs.branch_name.return_value = "autoswe/issue-1"
     vcs.get_ci_status.return_value = CIStatus(state="success", summary="ok")
     task = _task_entry()
     result = read_ci(vcs, task, {}, {}, now=_now())
     assert result == CIStatus(state="success", summary="ok")
+    vcs.branch_name.assert_called_once_with(1)
     vcs.get_ci_status.assert_called_once_with("autoswe/issue-1")
     assert task["ci_last_checked"] == "2026-01-01T00:00:00Z"
     assert task["ci_status"] == {
@@ -555,6 +557,18 @@ def test_read_ci_falls_back_to_vcs_branch_name_when_no_plan_branch():
     vcs.get_ci_status.return_value = CIStatus(state="none")
     task = _task_entry(plan_branch=None)
     read_ci(vcs, task, {}, {}, now=_now())
+    vcs.branch_name.assert_called_once_with(1)
+    vcs.get_ci_status.assert_called_once_with("autoswe/issue-1")
+
+
+def test_read_ci_uses_vcs_branch_name_even_when_plan_branch_set():
+    """plan_branch is the target/base branch (e.g. develop), not the pushed work branch."""
+    vcs = MagicMock()
+    vcs.branch_name.return_value = "autoswe/issue-1"
+    vcs.get_ci_status.return_value = CIStatus(state="success", summary="ok")
+    task = _task_entry(plan_branch="develop")
+    result = read_ci(vcs, task, {}, {}, now=_now())
+    assert result == CIStatus(state="success", summary="ok")
     vcs.branch_name.assert_called_once_with(1)
     vcs.get_ci_status.assert_called_once_with("autoswe/issue-1")
 

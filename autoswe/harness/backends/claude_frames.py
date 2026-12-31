@@ -329,6 +329,55 @@ def _serialize_frame(frame: dict) -> str:
         raise FrameSanitizationError() from None
 
 
+def _bound_oversized_value(value: Any, *, limit: int = TASK_FIELD_LIMIT_BYTES) -> Any:
+    """Mirror claude_code._bound_oversized_task_output for raw stdout frames.
+
+    Pass 1 bounds all strings to *limit* UTF-8 bytes while preserving smaller
+    metadata.  If container/key overhead still exceeds ``FRAME_LIMIT_BYTES``,
+    pass 2 clears string contents (``limit=0``) while keeping container shapes.
+    """
+    bounded, _ = bound_tool_result_value(value, limit=limit)
+    if _serialized_value_size(bounded) <= FRAME_LIMIT_BYTES:
+        return bounded
+    bounded, _ = bound_tool_result_value(bounded, limit=0)
+    if _serialized_value_size(bounded) <= FRAME_LIMIT_BYTES:
+        return bounded
+    raise FrameSanitizationError(
+        "Claude response payload could not be bounded without changing its shape"
+    )
+
+
+def _bound_tool_payload(value: Any, *, is_task: bool) -> tuple[Any, bool]:
+    """Bound a tool result or PostToolUse ``tool_response`` payload.
+
+    For Task/TaskOutput/Agent payloads, deduplicates identical ``output``/
+    ``result`` copies first, then bounds any remaining oversized strings (such
+    as ``Agent``'s ``content``/``prompt``) to ``TASK_FIELD_LIMIT_BYTES``.
+    Applies the oversized-metadata fallback if the bounded payload still
+    exceeds ``FRAME_LIMIT_BYTES``.
+    """
+    if is_task:
+        bounded, changed = bound_task_output_value(
+            value, bound_strings=isinstance(value, str)
+        )
+        bounded_extra, extra_changed = bound_tool_result_value(
+            bounded, limit=TASK_FIELD_LIMIT_BYTES
+        )
+        if extra_changed:
+            bounded = bounded_extra
+            changed = True
+    elif isinstance(value, str) and _utf8_size(value) > TASK_FIELD_LIMIT_BYTES:
+        bounded, changed = bound_task_output_value(value, bound_strings=True)
+    else:
+        bounded, changed = bound_tool_result_value(
+            value, limit=TOOL_RESULT_FIELD_LIMIT_BYTES
+        )
+    if _serialized_value_size(bounded) > FRAME_LIMIT_BYTES:
+        bounded = _bound_oversized_value(bounded, limit=TASK_FIELD_LIMIT_BYTES)
+        changed = True
+    return bounded, changed
+
+
 def sanitize_ndjson_frame(line: str, *, task_tool_ids: set[str] | None = None) -> str:
     """Sanitize one complete NDJSON line, or raise a bounded frame error.
 
@@ -347,7 +396,15 @@ def sanitize_ndjson_frame(line: str, *, task_tool_ids: set[str] | None = None) -
     # Match the SDK's stdout parser: object frames are JSON; other lines
     # (including diagnostic output such as "[SandboxDebug]") are passthrough.
     looks_json = stripped.startswith("{")
-    tokens = ("tool_use_result", "toolUseResult", "tool_result", "tool_use", "Task", "Agent")
+    tokens = (
+        "tool_use_result",
+        "toolUseResult",
+        "tool_result",
+        "tool_use",
+        "tool_response",
+        "Task",
+        "Agent",
+    )
     if (
         raw_size <= FRAME_LIMIT_BYTES
         and not looks_json
@@ -377,26 +434,46 @@ def sanitize_ndjson_frame(line: str, *, task_tool_ids: set[str] | None = None) -
             result = frame[key]
             try:
                 is_task = matching_tool or _is_task_shaped(result)
-                if is_task:
-                    bounded, result_changed = bound_task_output_value(
-                        result, bound_strings=isinstance(result, str)
-                    )
-                elif isinstance(result, str) and _utf8_size(result) > TASK_FIELD_LIMIT_BYTES:
-                    # Direct raw string with no tool metadata: bound at the
-                    # stricter 32 KiB Task limit.
-                    bounded, result_changed = bound_task_output_value(
-                        result, bound_strings=True
-                    )
-                else:
-                    # Non-Task tool_use_result (Read, Grep, Bash, Glob, MCP):
-                    # bound oversized string payloads to 64 KiB UTF-8.
-                    bounded, result_changed = bound_tool_result_value(
-                        result, limit=TOOL_RESULT_FIELD_LIMIT_BYTES
-                    )
+                bounded, result_changed = _bound_tool_payload(result, is_task=is_task)
+            except FrameSanitizationError:
+                raise
             except (RecursionError, TypeError, ValueError):
                 raise FrameSanitizationError("Claude tool payload could not be bounded") from None
             if result_changed:
                 frame[key] = bounded
+                changed = True
+
+    if frame.get("type") == "control_request":
+        request = frame.get("request")
+        hook_input = request.get("input") if isinstance(request, dict) else None
+        if (
+            isinstance(request, dict)
+            and request.get("subtype") == "hook_callback"
+            and isinstance(hook_input, dict)
+            and hook_input.get("hook_event_name") == "PostToolUse"
+            and "tool_response" in hook_input
+        ):
+            tool_name = hook_input.get("tool_name")
+            tool_response = hook_input["tool_response"]
+            try:
+                is_task = (
+                    (isinstance(tool_name, str) and tool_name in _TASK_TOOL_NAMES)
+                    or _is_task_shaped(tool_response)
+                )
+                bounded, resp_changed = _bound_tool_payload(
+                    tool_response, is_task=is_task
+                )
+            except FrameSanitizationError:
+                raise
+            except (RecursionError, TypeError, ValueError):
+                raise FrameSanitizationError(
+                    "Claude PostToolUse tool_response could not be bounded"
+                ) from None
+            if resp_changed:
+                hook_input["tool_response"] = bounded
+                # Signal AutoSWE's PostToolUse hooks to still emit
+                # updatedToolOutput so the CLI's context window is bounded too.
+                hook_input["_autoswe_prebounded"] = True
                 changed = True
 
     try:

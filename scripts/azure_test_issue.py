@@ -32,7 +32,7 @@ def get_tracker_and_cfg():
 
 
 def cmd_create():
-    tracker, repo_cfg = get_tracker_and_cfg()
+    tracker, _ = get_tracker_and_cfg()
     title = "[autoSWE Test] Sample bug — add greeting function"
     body = (
         "## Description\n"
@@ -46,26 +46,26 @@ def cmd_create():
         "- Running `python greeting.py` prints `Hello, World!`\n"
         "- Type hints are included\n"
     )
-    issue_id = tracker.create_issue(repo_cfg, title, body)
+    issue_id = tracker.create_issue(title, body)
     print(f"Created issue #{issue_id}: {title}")
     return issue_id
 
 
 def cmd_post(issue_id: int, text: str):
     """Post arbitrary text as a comment on an issue."""
-    tracker, repo_cfg = get_tracker_and_cfg()
-    cid = tracker.post_comment(repo_cfg, issue_id, text)
+    tracker, _ = get_tracker_and_cfg()
+    cid = tracker.post_comment(issue_id, text)
     print(f"Posted comment on issue #{issue_id} (comment_id={cid}): {text[:60]}...")
 
 
 def cmd_status(issue_id: int):
-    tracker, repo_cfg = get_tracker_and_cfg()
-    issue = tracker.fetch_issue(repo_cfg, issue_id)
+    tracker, _ = get_tracker_and_cfg()
+    issue = tracker.fetch_issue(issue_id)
     print(f"Issue #{issue.number}: {issue.title}")
     print(f"  State: {issue.state}")
     print(f"  Status (autoswe): {issue.status or 'none'}")
     print(f"  Labels: {issue.labels}")
-    comments = tracker.fetch_comments(repo_cfg, issue_id)
+    comments = tracker.fetch_comments(issue_id)
     print(f"  Comments ({len(comments)}):")
     for c in comments:
         bot = "[bot]" if c.is_bot else "[user]"
@@ -74,8 +74,8 @@ def cmd_status(issue_id: int):
 
 
 def cmd_list():
-    tracker, repo_cfg = get_tracker_and_cfg()
-    issues = tracker.list_open_issues(repo_cfg)
+    tracker, _ = get_tracker_and_cfg()
+    issues = tracker.list_open_issues()
     print(f"Open issues ({len(issues)}):")
     for iss in sorted(issues, key=lambda i: i.number, reverse=True)[:10]:
         status = iss.status or "none"

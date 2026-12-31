@@ -514,3 +514,107 @@ def test_runner_retryable_exceptions_fallback_when_missing():
     with patch("autoswe.harness.runner.ClaudeCodeBackend", return_value=backend):
         with pytest.raises(ValueError):
             runner.run("test", cwd="/tmp", cfg=_cfg(retries=1))
+
+
+# ---------------------------------------------------------------------------
+# State isolation across retries (Section 4.5 / issue #184 identity invariant)
+# ---------------------------------------------------------------------------
+
+
+def test_runner_resets_state_on_exception_retry():
+    """Mutations to spec.state in attempt 1 do not leak into attempt 2 on exception retry."""
+    from autoswe.harness import runner
+
+    seen_states: list[dict] = []
+    seen_ids: list[int] = []
+
+    class _MutatingRaisingBackend:
+        def __init__(self):
+            self.attempts = 0
+
+        @classmethod
+        def capabilities(cls) -> set[str]:
+            return {"resume", "progress_stream"}
+
+        @classmethod
+        def retryable_subtypes(cls) -> set[str]:
+            return set()
+
+        @classmethod
+        def retryable_exceptions(cls) -> tuple:
+            return (_CustomError,)
+
+        def run(self, spec: RunSpec):
+            async def _go():
+                self.attempts += 1
+                seen_ids.append(id(spec.state))
+                seen_states.append(dict(spec.state))
+                assert spec.state["nested"] == ["initial"]
+                if self.attempts == 1:
+                    spec.state["asked_question_md"] = "stale question"
+                    spec.state["nested"].append("from-attempt-1")
+                    raise _CustomError("transient")
+                spec.state["asked_question_md"] = "winning question"
+                spec.state["nested"].append("from-attempt-2")
+                return _make_result("success")
+            return _go()
+
+    state = {"nested": ["initial"]}
+    backend = _MutatingRaisingBackend()
+    with patch("autoswe.harness.runner.ClaudeCodeBackend", return_value=backend):
+        result = runner.run("test", cwd="/tmp", cfg=_cfg(retries=1), state=state)
+
+    assert result.subtype == "success"
+    assert backend.attempts == 2
+    # Issue #184 invariant: same dict object on every attempt.
+    assert seen_ids == [id(state), id(state)]
+    # Attempt 2 did not see attempt 1's mutations.
+    assert "asked_question_md" not in seen_states[1]
+    # Winning attempt's mutations remain in caller's state dict.
+    assert state["asked_question_md"] == "winning question"
+    assert state["nested"] == ["initial", "from-attempt-2"]
+
+
+def test_runner_resets_state_on_subtype_retry():
+    """Mutations to spec.state in attempt 1 do not leak into attempt 2 on subtype retry."""
+    from autoswe.harness import runner
+
+    seen_states: list[dict] = []
+    seen_ids: list[int] = []
+
+    class _MutatingSubtypeBackend:
+        def __init__(self):
+            self.attempts = 0
+
+        @classmethod
+        def capabilities(cls) -> set[str]:
+            return {"mode", "resume", "progress_stream"}
+
+        @classmethod
+        def retryable_subtypes(cls) -> set[str]:
+            return {"error"}
+
+        def run(self, spec: RunSpec):
+            async def _go():
+                self.attempts += 1
+                seen_ids.append(id(spec.state))
+                seen_states.append(dict(spec.state))
+                if self.attempts == 1:
+                    spec.state["asked_question_md"] = "stale question"
+                    spec.state["plan_posted"] = True
+                    return _make_result("error")
+                spec.state["question_posted"] = True
+                return _make_result("success")
+            return _go()
+
+    state: dict = {"initial": 1}
+    backend = _MutatingSubtypeBackend()
+    with patch("autoswe.harness.runner.ClaudeCodeBackend", return_value=backend):
+        result = runner.run("test", cwd="/tmp", cfg=_cfg(retries=1), state=state)
+
+    assert result.subtype == "success"
+    assert backend.attempts == 2
+    assert seen_ids == [id(state), id(state)]
+    assert "asked_question_md" not in seen_states[1]
+    assert "plan_posted" not in seen_states[1]
+    assert state == {"initial": 1, "question_posted": True}

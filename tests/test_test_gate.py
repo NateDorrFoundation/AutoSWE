@@ -214,6 +214,63 @@ def test_gate_timeout_is_non_gating(tmp_path):
     assert "timed out" in r.reason
 
 
+def test_resolve_quotes_python_executable_with_spaces(tmp_path, monkeypatch):
+    (tmp_path / "conftest.py").write_text("", encoding="utf-8")
+    exe_with_spaces = r"C:\Program Files\Python312\python.exe"
+    monkeypatch.setattr(sys, "executable", exe_with_spaces)
+    cmd, source = resolve_test_command(tmp_path, {}, {})
+    assert source == "python-detect"
+    assert f'"{exe_with_spaces}"' in cmd or f"'{exe_with_spaces}'" in cmd
+    assert cmd.endswith(" -m pytest -q")
+
+
+def test_gate_exit_5_fails_for_non_pytest_command(tmp_path):
+    r = run_test_gate(tmp_path, {}, {"test_command": f'{PY} -c "import sys; sys.exit(5)"'})
+    assert r.ok is False
+    assert r.ran is True
+    assert "exit 5" in r.reason
+
+
+def test_gate_exit_5_passes_for_pytest_command(tmp_path):
+    # Empty directory with conftest.py -> pytest collects 0 tests and exits 5.
+    (tmp_path / "conftest.py").write_text("", encoding="utf-8")
+    r = run_test_gate(tmp_path, {}, {})
+    assert r.ok is True
+    assert r.ran is False
+    assert "exit 5" in r.reason
+
+
+def test_gate_module_not_found_error_fails_gate(tmp_path):
+    r = run_test_gate(
+        tmp_path, {},
+        {"test_command": f'{PY} -c "import broken_dep_xyz_123"'},
+    )
+    assert r.ok is False
+    assert r.ran is True
+    assert "exit 1" in r.reason
+
+
+def test_gate_timeout_invokes_kill_process_tree(tmp_path, monkeypatch):
+    import autoswe.harness.test_gate as test_gate_mod
+
+    killed = []
+    orig_kill = test_gate_mod._kill_process_tree
+
+    def _spy(proc):
+        killed.append(proc.pid)
+        orig_kill(proc)
+
+    monkeypatch.setattr(test_gate_mod, "_kill_process_tree", _spy)
+    r = run_test_gate(
+        tmp_path, {"TEST_GATE_TIMEOUT": 1},
+        {"test_command": f'{PY} -c "import time; time.sleep(5)"'},
+    )
+    assert r.ok is True
+    assert r.ran is False
+    assert "timed out" in r.reason
+    assert len(killed) == 1
+
+
 def test_gate_output_tail_truncated(tmp_path):
     r = run_test_gate(tmp_path, {}, {"test_command": f"{PY} -c \"print('x'*10000)\""})
     assert r.ok is True

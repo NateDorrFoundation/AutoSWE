@@ -1,4 +1,7 @@
+import contextlib
 import json
+import os
+import tempfile
 
 import portalocker
 
@@ -9,20 +12,36 @@ dbg = get_debug_logger()
 
 
 def _atomic_write(path, data) -> None:
-    """Write JSON atomically via a temp file."""
-    tmp = path.with_suffix(".tmp")
+    """Write JSON atomically via a unique temp file with fsync."""
+    tmp_path = None
     try:
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(json.dumps(data, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
     except OSError as e:
         dbg.error("_atomic_write: failed to write %s: %s", path, e, exc_info=True)
         raise
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 def _load_json(path, default):
     if path.exists():
         try:
-            return json.loads(path.read_text())
+            return json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
             dbg.warning("_load_json: corrupt JSON at %s (offset %d): %s", path, e.pos, e.msg)
             log(f"[WARN] corrupt JSON at {path}, resetting")
@@ -32,9 +51,10 @@ def _load_json(path, default):
 class LockedQueue:
     """Context manager that loads queue.json under a file lock (cross-platform)."""
 
-    def __init__(self):
+    def __init__(self, *, read_only: bool = False):
         self._lock_path = AUTOSWE_DIR / "data" / ".queue.lock"
         self._fh = None
+        self._read_only = read_only
 
     def __enter__(self):
         try:
@@ -53,10 +73,15 @@ class LockedQueue:
         self.queue = _load_json(QUEUE_FILE, {})
         return self
 
-    def __exit__(self, *_):
-        _atomic_write(QUEUE_FILE, self.queue)
-        portalocker.unlock(self._fh)
-        self._fh.close()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if not self._read_only and exc_type is None:
+                _atomic_write(QUEUE_FILE, self.queue)
+        finally:
+            try:
+                portalocker.unlock(self._fh)
+            finally:
+                self._fh.close()
 
 
 def load_queue() -> dict:
@@ -66,7 +91,7 @@ def load_queue() -> dict:
     caller does its (potentially long) work *without* holding the lock and
     persists via :func:`save_queue`.
     """
-    with LockedQueue() as lq:
+    with LockedQueue(read_only=True) as lq:
         return lq.queue
 
 

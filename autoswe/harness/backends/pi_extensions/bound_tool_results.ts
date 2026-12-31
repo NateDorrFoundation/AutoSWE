@@ -104,17 +104,26 @@ export function boundToolResultEvent(
   if (Array.isArray(event.content)) {
     let contentChanged = false;
     const nextContent = event.content.map((block) => {
-      if (
-        block !== null &&
-        typeof block === "object" &&
-        (block as { type?: unknown }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        const text = (block as { text: string }).text;
-        const bounded = truncateUtf8(text, maxBytes);
-        if (bounded !== text) {
+      if (block !== null && typeof block === "object") {
+        const rec = block as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const text = rec.text;
+          const bounded = truncateUtf8(text, maxBytes);
+          if (bounded !== text) {
+            contentChanged = true;
+            return { ...rec, text: bounded };
+          }
+        } else if (
+          rec.type === "image" &&
+          typeof rec.data === "string" &&
+          Buffer.byteLength(rec.data, "utf8") > maxBytes
+        ) {
           contentChanged = true;
-          return { ...(block as Record<string, unknown>), text: bounded };
+          const mime = typeof rec.mimeType === "string" ? rec.mimeType : "image";
+          return {
+            type: "text",
+            text: `[image (${mime}) omitted by AutoSWE: ${Buffer.byteLength(rec.data, "utf8")} bytes exceeds ${maxBytes}-byte tool-result cap]`,
+          };
         }
       }
       return block;

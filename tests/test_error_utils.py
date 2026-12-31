@@ -161,12 +161,16 @@ def test_run_safe_survives_utf8_output_under_cp1252_locale(tmp_path, monkeypatch
     decode the UTF-8 payload returns intact.
     """
     import subprocess
+    import sys
 
     from autoswe.core.error_utils import _run_safe
 
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
 
-    out = _run_safe(str(tmp_path), ["printf", "add — em dash\n"])
+    out = _run_safe(
+        str(tmp_path),
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('add \u2014 em dash\\n'.encode('utf-8'))"],
+    )
     assert "—" in out
     # The fake default encoding is still in effect — the pin (not the
     # environment) is what kept this call alive.

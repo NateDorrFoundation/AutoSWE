@@ -127,6 +127,118 @@ def _store(
     )
 
 
+def _ingest_github(
+    tracker,
+    issue_number: int,
+    body: str,
+    comments: list,
+    acfg: dict,
+    repo_cfg: dict,
+    dest_dir: Path,
+    used: set[str],
+    total_state: dict,
+    html_body_cache: dict,
+    *,
+    opener=None,
+) -> list[Attachment]:
+    token = (repo_cfg or {}).get("pat") or (repo_cfg or {}).get("token", "")
+    raw_comments = [
+        {"id": getattr(c, "id", None), "body": getattr(c, "body", "") or ""}
+        for c in (comments or [])
+    ]
+    items: list[Attachment] = []
+    index = 1
+    for ctx in gh.discover_github_assets(body or "", raw_comments):
+        try:
+            data = gh.download_github_asset(
+                ctx.url,
+                owner=(repo_cfg or {}).get("owner", ""),
+                repo=(repo_cfg or {}).get("repo", ""),
+                issue_num=issue_number,
+                token=token,
+                max_bytes=acfg["max_size_bytes"],
+                context=ctx,
+                opener=opener,
+                html_body_cache=html_body_cache,
+            )
+        except Exception as e:
+            # Covers per-file size too: ``download_bytes`` enforces
+            # ``max_bytes`` while streaming and raises ``too_large``
+            # rather than ever returning oversize data.
+            dbg.warning("attachments: GitHub asset %s failed: %s", ctx.url, e)
+            continue
+        if total_state["total"] + len(data) > acfg["max_total_bytes"]:
+            dbg.warning("attachments: total cap reached; skipping %s", ctx.url)
+            break
+        total_state["total"] += len(data)
+        # A markdown ``alt`` is free text the issue author chose — it
+        # is a filename only when it *looks* like one (design doc
+        # §Design item 3); prose alts fall through to magic-byte
+        # sniffing.
+        alt = ctx.alt if looks_like_filename(ctx.alt) else None
+        try:
+            items.append(_store(data, dest_dir, alt, used, index, "github", ctx.url))
+        except OSError as e:
+            # Disk full / permission error while writing this file —
+            # best-effort: skip just this asset and keep going.
+            dbg.warning("attachments: could not store %s: %s", ctx.url, e)
+            continue
+        index += 1
+    return items
+
+
+def _ingest_azure(
+    tracker,
+    issue_number: int,
+    body: str,
+    comments: list,
+    acfg: dict,
+    repo_cfg: dict,
+    dest_dir: Path,
+    used: set[str],
+    total_state: dict,
+    html_body_cache: dict,
+    *,
+    opener=None,
+) -> list[Attachment]:
+    pat = (repo_cfg or {}).get("pat") or (repo_cfg or {}).get("token", "")
+    list_refs = getattr(tracker, "list_workitem_attachments", None)
+    raw_refs = list_refs(issue_number) if callable(list_refs) else []
+    refs = _normalize_azure_refs(raw_refs)
+    items: list[Attachment] = []
+    index = 1
+    for ref in refs:
+        try:
+            data = az.download_azure_attachment(
+                ref.url, pat, max_bytes=acfg["max_size_bytes"], opener=opener,
+            )
+        except Exception as e:
+            # Per-file size is enforced by the streaming cap inside
+            # ``download_bytes`` (raises ``too_large``; never returns
+            # oversize data).
+            dbg.warning("attachments: Azure asset %s failed: %s", ref.url, e)
+            continue
+        if total_state["total"] + len(data) > acfg["max_total_bytes"]:
+            dbg.warning("attachments: total cap reached; skipping %s", ref.url)
+            break
+        total_state["total"] += len(data)
+        try:
+            items.append(_store(data, dest_dir, ref.name, used, index, "azure", ref.url))
+        except OSError as e:
+            # Disk full / permission error while writing this file —
+            # best-effort: skip just this asset and keep going.
+            dbg.warning("attachments: could not store %s: %s", ref.url, e)
+            continue
+        index += 1
+    return items
+
+
+_INGESTORS = {
+    "github": _ingest_github,
+    "azure": _ingest_azure,
+}
+
+
 def ingest_task_attachments(
     tracker,
     issue_number: int,
@@ -148,6 +260,7 @@ def ingest_task_attachments(
         return None
 
     provider = (repo_cfg or {}).get("provider", "github").lower()
+    ingestor = _INGESTORS.get(provider)
     try:
         dest_dir = Path(tempfile.mkdtemp(prefix="autoswe-attach-"))
     except OSError as e:
@@ -157,7 +270,6 @@ def ingest_task_attachments(
     used: set[str] = set()
     total_state = {"total": 0}
     items: list[Attachment] = []
-    index = 1
     # Memoizes Mechanism B's html+json body re-fetch per containing body for
     # this ingest run only (never persisted): N assets in one private-repo
     # body cost one refetch, not N — the ~300s signed-URL JWT window covers a
@@ -165,76 +277,12 @@ def ingest_task_attachments(
     html_body_cache: dict = {}
 
     try:
-        if provider == "github":
-            token = (repo_cfg or {}).get("pat") or (repo_cfg or {}).get("token", "")
-            raw_comments = [
-                {"id": getattr(c, "id", None), "body": getattr(c, "body", "") or ""}
-                for c in (comments or [])
-            ]
-            for ctx in gh.discover_github_assets(body or "", raw_comments):
-                try:
-                    data = gh.download_github_asset(
-                        ctx.url,
-                        owner=(repo_cfg or {}).get("owner", ""),
-                        repo=(repo_cfg or {}).get("repo", ""),
-                        issue_num=issue_number,
-                        token=token,
-                        max_bytes=acfg["max_size_bytes"],
-                        context=ctx,
-                        opener=opener,
-                        html_body_cache=html_body_cache,
-                    )
-                except Exception as e:
-                    # Covers per-file size too: ``download_bytes`` enforces
-                    # ``max_bytes`` while streaming and raises ``too_large``
-                    # rather than ever returning oversize data.
-                    dbg.warning("attachments: GitHub asset %s failed: %s", ctx.url, e)
-                    continue
-                if total_state["total"] + len(data) > acfg["max_total_bytes"]:
-                    dbg.warning("attachments: total cap reached; skipping %s", ctx.url)
-                    break
-                total_state["total"] += len(data)
-                # A markdown ``alt`` is free text the issue author chose — it
-                # is a filename only when it *looks* like one (design doc
-                # §Design item 3); prose alts fall through to magic-byte
-                # sniffing.
-                alt = ctx.alt if looks_like_filename(ctx.alt) else None
-                try:
-                    items.append(_store(data, dest_dir, alt, used, index, "github", ctx.url))
-                except OSError as e:
-                    # Disk full / permission error while writing this file —
-                    # best-effort: skip just this asset and keep going.
-                    dbg.warning("attachments: could not store %s: %s", ctx.url, e)
-                    continue
-                index += 1
-        elif provider == "azure":
-            pat = (repo_cfg or {}).get("pat") or (repo_cfg or {}).get("token", "")
-            list_refs = getattr(tracker, "list_workitem_attachments", None)
-            raw_refs = list_refs(issue_number) if callable(list_refs) else []
-            refs = _normalize_azure_refs(raw_refs)
-            for ref in refs:
-                try:
-                    data = az.download_azure_attachment(
-                        ref.url, pat, max_bytes=acfg["max_size_bytes"], opener=opener,
-                    )
-                except Exception as e:
-                    # Per-file size is enforced by the streaming cap inside
-                    # ``download_bytes`` (raises ``too_large``; never returns
-                    # oversize data).
-                    dbg.warning("attachments: Azure asset %s failed: %s", ref.url, e)
-                    continue
-                if total_state["total"] + len(data) > acfg["max_total_bytes"]:
-                    dbg.warning("attachments: total cap reached; skipping %s", ref.url)
-                    break
-                total_state["total"] += len(data)
-                try:
-                    items.append(_store(data, dest_dir, ref.name, used, index, "azure", ref.url))
-                except OSError as e:
-                    # Disk full / permission error while writing this file —
-                    # best-effort: skip just this asset and keep going.
-                    dbg.warning("attachments: could not store %s: %s", ref.url, e)
-                    continue
-                index += 1
+        if ingestor is not None:
+            items = ingestor(
+                tracker, issue_number, body, comments,
+                acfg, repo_cfg, dest_dir, used, total_state, html_body_cache,
+                opener=opener,
+            )
         else:
             # Unknown provider — no known attachment source.
             dbg.debug("attachments: provider %r has no attachment source", provider)

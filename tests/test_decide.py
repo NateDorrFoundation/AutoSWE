@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from autoswe.orch.decide import _resume_kind, decide
+from autoswe.orch.decide import (
+    _is_author_allowed,
+    _parse_allowlist,
+    _resume_kind,
+    decide,
+)
 from autoswe.orch.types import (
     Action,
     ApiState,
@@ -492,3 +498,242 @@ def test_decide_bare_sync_has_no_requested_branch(status):
     action = decide(world)
     assert action.kind == "sync_branch", (status, action)
     assert action.requested_branch is None
+
+
+# ---------------------------------------------------------------------------
+# /skip and /abort on pending and waiting tasks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cmd,expected_kind", [("/skip", "skip"), ("/abort", "abort")])
+def test_decide_pending_skip_and_abort(cmd, expected_kind):
+    """/skip and /abort on a pending task return skip/abort, not fix."""
+    world = _review_world(
+        "pending",
+        [
+            {"body": cmd, "created_at": "t1", "id": 11, "author_login": "owner"},
+        ],
+    )
+    action = decide(world)
+    assert action.kind == expected_kind
+    assert action.triggering_comment_id == 11
+
+
+@pytest.mark.parametrize("cmd,expected_kind", [("/skip", "skip"), ("/abort", "abort")])
+def test_decide_waiting_skip_and_abort_reply(cmd, expected_kind):
+    """/skip and /abort replies on a waiting task return skip/abort without resuming or bumping attempts."""
+    world = _review_world(
+        "waiting",
+        [
+            {"body": "Need clarification?\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+            {"body": cmd, "created_at": "t2", "id": 11, "author_login": "owner"},
+        ],
+    )
+    initial_attempts = world.task.attempt_count
+    action = decide(world)
+    assert action.kind == expected_kind
+    assert action.user_reply_text is None
+    assert action.triggering_comment_id == 11
+    assert action.attempt_count == 0
+    assert world.task.attempt_count == initial_attempts
+
+
+# ---------------------------------------------------------------------------
+# Section 4.1: Allowlist & guard bugs in decide.py
+# ---------------------------------------------------------------------------
+
+
+def test_allowlist_case_insensitive_parse_and_match():
+    """Allowlist matching is case-insensitive for both author_login and raw_author_login."""
+    assert _parse_allowlist("Alice, Bob") == {"alice", "bob"}
+    assert _parse_allowlist(["Alice", "BOB"]) == {"alice", "bob"}
+
+    cfg_str = _default_cfg({"ALLOWED_AUTHORS": "Alice, Bob"})
+    assert _is_author_allowed("ALICE", cfg_str, {})
+    assert _is_author_allowed("OWNER", cfg_str, {}, raw_author_login="bOb")
+    assert not _is_author_allowed("eve", cfg_str, {}, raw_author_login="EVE")
+
+    repo_cfg_list = {"allowed_authors": ["Charlie", "Dana"]}
+    assert _is_author_allowed("charlie", cfg_str, repo_cfg_list)
+    assert _is_author_allowed("OWNER", cfg_str, repo_cfg_list, raw_author_login="dAnA")
+    assert not _is_author_allowed("alice", cfg_str, repo_cfg_list)
+
+
+def test_unauthorized_newer_command_does_not_mask_earlier_authorized_command():
+    """A newer unauthorized /fix must not mask an earlier authorized /fix."""
+    world = _review_world(
+        "fixed",
+        [
+            {"body": "Done\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+            {"body": "/fix earlier authorized", "created_at": "t2", "id": 11, "author_login": "Alice"},
+            {"body": "/fix unauthorized", "created_at": "t3", "id": 12, "author_login": "Mallory"},
+        ],
+        last_dispatched_command="/plan",
+        last_dispatched_command_id=9,
+    )
+    world = dataclasses.replace(
+        world,
+        cfg=_default_cfg({"ALLOWED_AUTHORS": "alice"}),
+    )
+    action = decide(world)
+    assert action.kind == "fix"
+    assert action.triggering_comment_id == 11
+    assert action.guidance == "earlier authorized"
+
+
+def test_only_unauthorized_command_suppresses_auto_dispatch_new():
+    """If the only command is unauthorized, auto_dispatch_new stays blocked."""
+    issue = NormalizedIssue(
+        number=42, title="T", body="", owner="owner", repo="repo",
+        state="open", creator_login="alice",
+    )
+    api = ApiState(
+        issue=issue,
+        comments=(
+            NormalizedComment(
+                body="/fix unauthorized", created_at="t1",
+                author_login="mallory", raw_author_login="mallory", id=11,
+            ),
+        ),
+    )
+    task = TaskState(
+        slug="gh:owner_repo_42", owner="owner", repo="repo", issue_number=42,
+        title="T", body="", status=None, plan_branch=None, base_branch="main",
+        attempt_count=0, first_dispatched_at=None, last_dispatched_command=None,
+        last_dispatched_command_id=None, last_consumed_reply_id=None,
+        session_id=None, pr_number=None, guard_blocked=False, gh_closed=False,
+        pending_command=None, pending_guidance=None, pending_user_reply=None,
+        suppress_welcome=True,
+    )
+    world = World(
+        api=api,
+        task=task,
+        cfg=_default_cfg({"ALLOWED_AUTHORS": "alice"}),
+        repo_cfg={"auto_dispatch_new": True},
+    )
+    action = decide(world)
+    assert action.kind == "noop"
+
+
+def _expired_ts(hours: float = 5.0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+def test_planned_replan_branch_enforces_attempt_and_time_limits():
+    """planned + /plan --branch enforces both MAX_ATTEMPTS and MAX_TOTAL_HOURS."""
+    comments = [
+        {"body": "Plan ready\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+        {"body": "/plan --branch feat/v2", "created_at": "t2", "id": 11, "author_login": "owner"},
+    ]
+    base = _review_world(
+        "planned", comments,
+        last_dispatched_command="/plan", last_dispatched_command_id=10,
+    )
+
+    at_limit = dataclasses.replace(base, task=dataclasses.replace(base.task, attempt_count=3))
+    action = decide(at_limit)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "attempts"
+
+    timed_out = dataclasses.replace(
+        base,
+        task=dataclasses.replace(base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(timed_out)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "time"
+
+
+def test_planned_non_plan_command_enforces_attempt_and_time_limits():
+    """planned + /fix enforces MAX_ATTEMPTS and exempts MAX_TOTAL_HOURS (Bug #119); other commands enforce both."""
+    fix_comments = [
+        {"body": "Plan ready\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+        {"body": "/fix", "created_at": "t2", "id": 11, "author_login": "owner"},
+    ]
+    fix_base = _review_world(
+        "planned", fix_comments,
+        last_dispatched_command="/plan", last_dispatched_command_id=10,
+    )
+
+    at_limit = dataclasses.replace(fix_base, task=dataclasses.replace(fix_base.task, attempt_count=3))
+    action = decide(at_limit)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "attempts"
+
+    timed_out = dataclasses.replace(
+        fix_base,
+        task=dataclasses.replace(fix_base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(timed_out)
+    assert action.kind == "fix"
+
+    review_comments = [
+        {"body": "Plan ready\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+        {"body": "/review", "created_at": "t2", "id": 11, "author_login": "owner"},
+    ]
+    review_base = _review_world(
+        "planned", review_comments,
+        last_dispatched_command="/plan", last_dispatched_command_id=10,
+    )
+    review_timed_out = dataclasses.replace(
+        review_base,
+        task=dataclasses.replace(review_base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(review_timed_out)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "time"
+
+
+def test_waiting_reply_slash_command_enforces_attempt_and_time_limits():
+    """waiting + reply /fix enforces both MAX_ATTEMPTS and MAX_TOTAL_HOURS."""
+    comments = [
+        {"body": "Need clarification?\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+        {"body": "/fix", "created_at": "t2", "id": 11, "author_login": "owner"},
+    ]
+    base = _review_world("waiting", comments)
+
+    at_limit = dataclasses.replace(base, task=dataclasses.replace(base.task, attempt_count=3))
+    action = decide(at_limit)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "attempts"
+
+    timed_out = dataclasses.replace(
+        base,
+        task=dataclasses.replace(base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(timed_out)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "time"
+
+
+def test_pending_command_enforces_attempt_and_time_limits():
+    """pending + /fix enforces both MAX_ATTEMPTS and MAX_TOTAL_HOURS."""
+    comments = [
+        {"body": "/fix", "created_at": "t1", "id": 11, "author_login": "owner"},
+    ]
+    base = _review_world("pending", comments)
+
+    at_limit = dataclasses.replace(base, task=dataclasses.replace(base.task, attempt_count=4))
+    action = decide(at_limit)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "attempts"
+
+    timed_out = dataclasses.replace(
+        base,
+        task=dataclasses.replace(base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(timed_out)
+    assert action.kind == "mark_failed_limit"
+    assert action.limit_reason == "time"
+
+
+def test_elapsed_hours_since_handles_naive_timestamps():
+    """_elapsed_hours_since treats naive ISO timestamps and naive now as UTC."""
+    from autoswe.orch.decide import _elapsed_hours_since
+
+    now_aware = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    assert _elapsed_hours_since("2026-06-01T10:00:00", now=now_aware) == pytest.approx(2.0)
+
+    now_naive = datetime(2026, 6, 1, 12, 0, 0)
+    assert _elapsed_hours_since("2026-06-01T10:00:00+00:00", now=now_naive) == pytest.approx(2.0)
+    assert _elapsed_hours_since("2026-06-01T10:00:00", now=now_naive) == pytest.approx(2.0)

@@ -505,6 +505,45 @@ def test_redacts_anthropic_key():
     assert "sk-ant-" not in result
 
 
+@pytest.mark.parametrize(
+    "input_val,expected",
+    [
+        # OpenAI / Codex API keys
+        ("sk-abcdefghijklmnopqrstuvwxyz1234", MASK),
+        ("sk-proj-abc123def456ghi789jkl012_mno-345", MASK),
+        ("Bearer sk-proj-abc123def456ghi789jkl012", f"Bearer {MASK}"),
+        # Non-matching safe strings (word boundary & min length)
+        ("sk-short", "sk-short"),
+        ("disk-very-long-identifier-123456", "disk-very-long-identifier-123456"),
+        ("task-very-long-identifier-123456", "task-very-long-identifier-123456"),
+        # x-api-key headers and key-value formats
+        ("x-api-key: my-secret-header-value", f"x-api-key: {MASK}"),
+        ("X-API-Key: MixedCaseSecret123", f"X-API-Key: {MASK}"),
+        ('{"x-api-key": "json-secret-value", "other": "keep"}',
+         f'{{"x-api-key": "{MASK}", "other": "keep"}}'),
+        ("{'x-api-key': 'dict-secret-value'}",
+         f"{{'x-api-key': '{MASK}'}}"),
+        ("x-api-key=eq-secret-value; path=/api",
+         f"x-api-key={MASK}; path=/api"),
+        ("https://example.com/api?x-api-key=secret&other=keep",
+         f"https://example.com/api?x-api-key={MASK}&other=keep"),
+        # Additional URL query parameters
+        ("https://example.com/api?auth_token=tok123&other=keep",
+         f"https://example.com/api?auth_token={MASK}&other=keep"),
+        ("https://example.com/api?secret=sec123&client_secret=csec456&sig=sig789",
+         f"https://example.com/api?secret={MASK}&client_secret={MASK}&sig={MASK}"),
+        ("https://example.com/api?AUTH_TOKEN=upper1&CLIENT_SECRET=upper2&SIG=upper3&keep=ok",
+         f"https://example.com/api?AUTH_TOKEN={MASK}&CLIENT_SECRET={MASK}&SIG={MASK}&keep=ok"),
+    ],
+)
+def test_mask_sensitive_item_2_8_patterns(input_val, expected):
+    """Verify OpenAI/Codex keys, x-api-key headers, and extended URL query params."""
+    once = mask_sensitive(input_val)
+    assert once == expected
+    # Idempotency
+    assert mask_sensitive(once) == once
+
+
 def test_redaction_in_log_file_via_filter(tmp_path):
     """End-to-end: token logged via logger must be redacted in the file on disk."""
     # Use a dedicated logger to avoid singleton-state issues with autoswe.debug

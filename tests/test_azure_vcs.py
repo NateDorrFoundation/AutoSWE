@@ -58,9 +58,9 @@ def test_find_existing_pr_found(vcs, mock_ado_request, ado_route_table):
     assert result.number == 42
     assert result.url == "https://dev.azure.com/my-org/my-project/_git/my-repo/pullrequest/42"
 
-    # Verify query params include sourceRefName and status
+    # Verify query params include sourceRefName (URL-encoded) and status
     call = mock_ado_request.calls[0]
-    assert "sourceRefName=refs/heads/autoswe/issue-100" in call["path"]
+    assert "sourceRefName=refs/heads/autoswe%2Fissue-100" in call["path"]
     assert "searchCriteria.status=active" in call["path"]
 
 
@@ -182,14 +182,14 @@ def test_link_branch_to_issue_no_op(vcs):
 # -- find_existing_pr query params --
 
 def test_find_existing_pr_query_filters_by_branch(vcs, mock_ado_request, ado_route_table):
-    """find_existing_pr sends sourceRefName and status=active in query params."""
+    """find_existing_pr sends URL-encoded sourceRefName and status=active in query params."""
     fixture = load_ado_fixture("pullrequest_active.json")
     ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests")] = fixture
 
     vcs.find_existing_pr("autoswe/issue-100")
 
     call = mock_ado_request.calls[0]
-    assert "sourceRefName=refs/heads/autoswe/issue-100" in call["path"]
+    assert "sourceRefName=refs/heads/autoswe%2Fissue-100" in call["path"]
     assert "searchCriteria.status=active" in call["path"]
 
 
@@ -221,24 +221,124 @@ def test_find_existing_pr_returns_first_active(vcs, mock_ado_request, ado_route_
     assert result.number == 42  # Returns first from filtered result
 
 
-# -- clone_url uses raw org/project --
+# -- clone_url URL-encodes org/project/repo --
 
 def test_clone_url_uses_raw_org_project():
-    """clone_url uses raw org/project (not URL-encoded) for HTTPS clone.
-
-    URL encoding is applied for API paths, but clone URLs use the raw values
-    since the client handles encoding automatically.
-    """
+    """clone_url URL-encodes org/project/repo so spaces/special chars don't break git."""
     vcs = AzureVCS({
         "org": "my org",
         "project": "my project",
-        "repo": "repo",
+        "repo": "my repo",
         "pat": "fake_pat",
     })
     url = vcs.clone_url()
-    # clone_url uses raw values, not encoded
-    assert "/my org/" in urlparse(url).path
-    assert "/my project/" in urlparse(url).path
+    assert "/my%20org/my%20project/_git/my%20repo" in urlparse(url).path
+
+
+def test_get_ci_status_scopes_by_repo_and_aggregates_pipelines(mock_ado_request, ado_route_table):
+    """get_ci_status includes repositoryId, $top=20, and aggregates latest build per pipeline."""
+    vcs = AzureVCS({
+        "org": "my org",
+        "project": "my project",
+        "repo": "my repo",
+        "repo_id": "repo-uuid-1",
+        "pat": "fake_pat",
+    })
+    ado_route_table[
+        ("GET", "https://dev.azure.com/my%20org/my%20project/_apis/build/builds")
+    ] = {
+        "value": [
+            # Latest build for pipeline 2 succeeded (queued later)
+            {
+                "id": 202,
+                "definition": {"id": 2, "name": "lint"},
+                "status": "completed",
+                "result": "succeeded",
+                "sourceVersion": "sha1",
+            },
+            # Latest build for pipeline 1 FAILED (would have been missed with $top=1)
+            {
+                "id": 201,
+                "definition": {"id": 1, "name": "tests"},
+                "status": "completed",
+                "result": "failed",
+                "sourceVersion": "sha1",
+            },
+            # Older build for pipeline 1 succeeded — must be ignored (deduped by def id)
+            {
+                "id": 101,
+                "definition": {"id": 1, "name": "tests"},
+                "status": "completed",
+                "result": "succeeded",
+                "sourceVersion": "sha0",
+            },
+        ],
+    }
+
+    status = vcs.get_ci_status("autoswe/issue-42", ref_sha="sha1")
+
+    assert status.state == "failure"
+    assert status.failing == ["tests"]
+    assert status.total == 2
+    assert "my%20org/my%20project/_build/results?buildId=201" in (status.url or "")
+    req_path = mock_ado_request.calls[0]["path"]
+    assert "repositoryId=repo-uuid-1" in req_path
+    assert "repositoryType=TfsGit" in req_path
+    assert "$top=20" in req_path
+    assert "branchName=refs/heads/autoswe%2Fissue-42" in req_path
+
+
+def test_get_ci_failures_scans_multiple_failing_pipelines(mock_ado_request, ado_route_table):
+    """get_ci_failures collects failures across latest builds of multiple pipelines."""
+    vcs = AzureVCS({
+        "org": "my-org",
+        "project": "my-project",
+        "repo": "my-repo",
+        "repo_id": "repo-uuid-1",
+        "pat": "fake_pat",
+    })
+    def _builds_or_timeline(method, path, pat, body=None):
+        if "/9/timeline" in path:
+            return {
+                "records": [
+                    {
+                        "id": "rec-1",
+                        "name": "pytest",
+                        "result": "failed",
+                        "issues": [{"message": "1 failed"}],
+                    },
+                ],
+            }
+        return {
+            "value": [
+                {
+                    "id": 10,
+                    "definition": {"id": 1, "name": "build"},
+                    "status": "completed",
+                    "result": "succeeded",
+                    "sourceVersion": "sha1",
+                },
+                {
+                    "id": 9,
+                    "definition": {"id": 2, "name": "tests"},
+                    "status": "completed",
+                    "result": "failed",
+                    "sourceVersion": "sha1",
+                },
+            ],
+        }
+
+    ado_route_table[
+        ("GET", "https://dev.azure.com/my-org/my-project/_apis/build/builds")
+    ] = _builds_or_timeline
+
+    failures = vcs.get_ci_failures("autoswe/issue-42", ref_sha="sha1")
+
+    assert len(failures) == 1
+    assert failures[0].check == "pytest"
+    assert "1 failed" in failures[0].excerpt
+    assert "repositoryId=repo-uuid-1" in mock_ado_request.calls[0]["path"]
+    assert "$top=20" in mock_ado_request.calls[0]["path"]
 
 
 # -- branch_name consistency --
@@ -655,13 +755,44 @@ def test_open_pull_request_no_work_item_refs_for_non_issue_branch(vcs, mock_ado_
 
 def test_link_pr_to_issue_patches_work_item_refs(vcs, mock_ado_request, ado_route_table):
     """link_pr_to_issue (self-heal path) PATCHes workItemRefs onto the PR."""
-    ado_route_table[("PATCH", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43")] = {}
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {"workItemRefs": []}
+    ado_route_table[("PATCH", url)] = {}
 
     vcs.link_pr_to_issue(101, 43)
 
-    call = mock_ado_request.calls[0]
-    assert call["method"] == "PATCH"
-    assert call["body"] == {"workItemRefs": [{"id": 101}]}
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["body"] == {"workItemRefs": [{"id": 101}]}
+
+
+def test_link_pr_to_issue_preserves_existing_refs(vcs, mock_ado_request, ado_route_table):
+    """link_pr_to_issue merges with existing workItemRefs instead of replacing them."""
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {
+        "workItemRefs": [{"id": "77", "url": "https://dev.azure.com/my-org/_apis/wit/workItems/77"}],
+    }
+    ado_route_table[("PATCH", url)] = {}
+
+    vcs.link_pr_to_issue(101, 43)
+
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["body"] == {"workItemRefs": [{"id": "77"}, {"id": 101}]}
+
+
+def test_link_pr_to_issue_skips_patch_when_already_linked(vcs, mock_ado_request, ado_route_table):
+    """link_pr_to_issue is a no-op when the issue is already in workItemRefs."""
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {
+        "workItemRefs": [{"id": "101"}],
+    }
+    ado_route_table[("PATCH", url)] = {}
+
+    vcs.link_pr_to_issue(101, 43)
+
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert patch_calls == []
 
 
 def test_commit_trailer_is_hash_issue_number(vcs):
@@ -728,3 +859,36 @@ def test_get_linkage_read_failure_records_pr_link_missing(vcs, mock_ado_request,
 
 def test_azure_declares_no_branch_link_capability(vcs):
     assert Capability.BRANCH_LINK not in vcs.capabilities()
+
+
+def test_open_pull_request_link_issue_false_omits_work_item_refs(vcs, mock_ado_request, ado_route_table):
+    """Catch-up PRs pass link_issue=False so control work items are not linked."""
+    fixture = load_ado_fixture("pullrequest_created.json")
+    ado_route_table[("POST", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests")] = fixture
+
+    vcs.open_pull_request(
+        branch="autoswe/issue-101",
+        base="develop",
+        title="Catch up `develop` with `main`",
+        body="catch-up body",
+        link_issue=False,
+    )
+
+    call = mock_ado_request.calls[0]
+    assert "workItemRefs" not in call["body"]
+
+
+def test_open_pull_request_default_links_work_item(vcs, mock_ado_request, ado_route_table):
+    """Normal PRs include workItemRefs for the issue number extracted from branch."""
+    fixture = load_ado_fixture("pullrequest_created.json")
+    ado_route_table[("POST", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests")] = fixture
+
+    vcs.open_pull_request(
+        branch="autoswe/issue-101",
+        base="main",
+        title="Fix #101",
+        body="fix body",
+    )
+
+    call = mock_ado_request.calls[0]
+    assert call["body"]["workItemRefs"] == [{"id": 101}]

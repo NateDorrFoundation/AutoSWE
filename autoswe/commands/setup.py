@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
 import sys
 from pathlib import Path
 from urllib import error as url_error
@@ -23,27 +24,70 @@ from autoswe.core.logging_utils import mask_sensitive
 _ENV_FILE = AUTOSWE_DIR / "config" / "autoswe.env"
 
 _ENV_SCHEMA = [
-    ("MAX_CONCURRENT",    "1",       "Max simultaneous agent jobs"),
-    ("MAX_ATTEMPTS",      "3",       "Max restart attempts per issue before failing"),
-    ("MAX_TOTAL_HOURS",   "2",       "Max total time per issue in hours"),
-    ("AGENT_TIMEOUT",     "7200",    "Max Claude session runtime in seconds"),
-    ("AGENT_RETRY_ON_FAILURE", "0", "Retry agent on timeout/SDK error (0=no retry, 1=retry once; useful for Ollama)"),
-    ("WORKTREE_DIR",      "worktrees", "Worktree root directory (relative or absolute)"),
-    ("SILENT_REPORTING",  "false",   "Suppress welcome comments (true/false)"),
-    ("MINIMAL_POSTING",   "false",   "Two API calls per dispatch: start post + final result (true/false)"),
-    ("AUTO_ASSIGN",       "true",    "Auto-assign issues to authenticated user (true/false)"),
-    ("ASSIGN_USER",       "",        "Override assignee login (blank = token owner)"),
-    ("AUTO_CREATE_PR",    "false",   "Automatically open a PR after /fix succeeds (true/false)"),
-    ("CLAUDE_CLI_PATH",   "",        "Path to claude binary (blank = use PATH)"),
-    ("PLAN_MODEL",        "",        "Model for /plan phase (blank = SDK default)"),
-    ("FIX_MODEL",         "",        "Model for /fix phase (blank = SDK default)"),
-    ("REVIEW_MODEL",      "",        "Model for /review phase (blank = SDK default)"),
-    ("ANTHROPIC_AUTH_TOKEN", "",     "Auth token (e.g. 'ollama' for local server)"),
-    ("ANTHROPIC_API_KEY",    "",     "Anthropic API key"),
-    ("ANTHROPIC_BASE_URL",   "",     "API endpoint (e.g. http://localhost:11434)"),
+    ("MAX_CONCURRENT",           "1",         "Max simultaneous agent jobs"),
+    ("MAX_ATTEMPTS",             "3",         "Max restart attempts per issue before failing"),
+    ("MAX_TOTAL_HOURS",          "2",         "Max total time per issue in hours"),
+    ("MAX_DRAIN_CYCLES",         "50",        "Max drain cycles for poller --drain"),
+    ("AGENT_TIMEOUT",            "7200",      "Max agent session runtime in seconds"),
+    ("MAX_TURNS",                "200",       "Agent turn cap for /plan and /fix (claude_code only)"),
+    ("REVIEW_MAX_TURNS",         "80",        "Agent turn cap for read-only /review (claude_code only)"),
+    ("AGENT_RETRY_ON_FAILURE",   "0",         "Retry agent on timeout/SDK error (0=no retry, 1=retry once; useful for Ollama)"),
+    ("AGENT_RETRY_ON_SUBTYPE",   "",          "Comma-separated RunResult.subtype values triggering retry (blank=backend default)"),
+    ("WORKTREE_ORPHAN_POLICY",   "commit",    "Dirty worktree policy on killed dispatch (commit/discard/log_only)"),
+    ("WORKTREE_DIR",             "worktrees", "Worktree root directory (relative or absolute)"),
+    ("SILENT_REPORTING",         "false",     "Suppress welcome comments (true/false)"),
+    ("MINIMAL_POSTING",          "false",     "Two API calls per dispatch: start post + final result (true/false)"),
+    ("AUTO_ASSIGN",              "true",      "Auto-assign issues to authenticated user (true/false)"),
+    ("ASSIGN_USER",              "",          "Override assignee login (blank = token owner)"),
+    ("BOT_NAME",                 "autoswe",   "Bot identifier for label prefix and comment markers"),
+    ("ALLOWED_AUTHORS",          "",          "Comma-separated allowed author logins (blank = unrestricted)"),
+    ("SYNC_STRATEGY",            "merge",     "Strategy for /sync (merge/rebase)"),
+    ("AUTO_CREATE_PR",           "false",     "Automatically open a PR after /fix succeeds (true/false)"),
+    ("LINK_BRANCH_TO_ISSUE",     "true",      "Link feature branches to issues in provider UI (true/false)"),
+    ("LINK_COMMIT_TRAILER",      "true",      "Append provider commit trailer to commits (true/false)"),
+    ("PR_REQUIRE_SYNC",          "true",      "Gate /pr on branch being synced with base (true/false)"),
+    ("PR_REQUIRE_CI",            "true",      "Gate /pr on CI passing (true/false)"),
+    ("PR_CI_ERROR_POLICY",       "block",     "Policy when CI status read errors (block/open)"),
+    ("AUTO_PURGE_BRANCHES",      "false",     "Prune worktrees/branches whose remote branch is deleted (true/false)"),
+    ("AUTO_CLOSE_ON_MERGE",      "true",      "Explicitly close issue on merge when platform will not (true/false)"),
+    ("done_state",               "",          "Azure only: target System.State on close (blank = discover, else Closed)"),
+    ("TEST_GATE",                "true",      "Run post-fix test gate before marking fixed (true/false)"),
+    ("TEST_GATE_TIMEOUT",        "600",       "Post-fix test gate timeout in seconds"),
+    ("TEST_COMMAND",             "",          "Explicit post-fix test command (blank = per-repo/auto-detect)"),
+    ("CI_WATCH",                 "true",      "Poll CI status for watched tasks (true/false)"),
+    ("CI_POLL_INTERVAL_SEC",     "120",       "Min seconds between CI API polls per watched task"),
+    ("AUTO_FIX_ON_GATE_FAILURE", "true",      "Auto-dispatch /fix on red CI or test gate (true/false)"),
+    ("GATE_MAX_FIX_ATTEMPTS",    "2",         "Shared auto-fix budget for CI and test gate failures"),
+    ("CI_LOG_MAX_CHARS",         "4000",      "Max chars of CI failure output passed to fix prompt"),
+    ("ATTACHMENTS_ENABLED",      "true",      "Ingest issue/work-item attachments (true/false)"),
+    ("ATTACHMENT_MAX_SIZE_BYTES", "10485760", "Per-file attachment size cap in bytes (10 MiB)"),
+    ("ATTACHMENT_MAX_TOTAL_BYTES", "26214400", "Per-issue total attachment size cap in bytes (25 MiB)"),
+    ("PLAN_HARNESS",             "",          "Named harness profile for /plan from harnesses.json"),
+    ("FIX_HARNESS",              "",          "Named harness profile for /fix from harnesses.json"),
+    ("REVIEW_HARNESS",           "",          "Named harness profile for /review from harnesses.json"),
+    ("CLAUDE_CLI_PATH",          "",          "Path to claude binary (blank = use PATH)"),
+    ("PLAN_MODEL",               "",          "Legacy model for /plan phase (superseded by PLAN_HARNESS)"),
+    ("FIX_MODEL",                "",          "Legacy model for /fix phase (superseded by FIX_HARNESS)"),
+    ("REVIEW_MODEL",             "",          "Legacy model for /review phase (superseded by REVIEW_HARNESS)"),
+    ("ANTHROPIC_AUTH_TOKEN",     "",          "Auth token (e.g. 'ollama' for local server)"),
+    ("ANTHROPIC_API_KEY",        "",          "Anthropic API key"),
+    ("ANTHROPIC_BASE_URL",       "",          "API endpoint (e.g. http://localhost:11434)"),
 ]
 
 _ANTHROPIC_KEYS = {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"}
+_SECRET_ENV_KEYS = {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"}
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    """Write a file containing credentials with owner-only permissions on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        path.write_text(content, encoding="utf-8")
+    else:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(path, 0o600)
 
 
 def _prompt(label: str, default: str = "", secret: bool = False) -> str:
@@ -108,7 +152,7 @@ def _gh_list_repos(token: str) -> list[str]:
     # Deferred import: avoids pulling in the tracking/api module when this function isn't called,
     # keeping wizard startup fast.  Wrapped so a missing dependency doesn't crash setup.
     try:
-        from autoswe.tracking.api import fetch_owned_repos
+        from autoswe.providers.github.api import fetch_owned_repos
         return fetch_owned_repos(token)
     except Exception:  # pragma: no cover — network/provider failures during setup are expected fallbacks
         return []
@@ -344,7 +388,11 @@ def _wizard_env() -> dict[str, str]:
     for key, default, description in _ENV_SCHEMA:
         if key in _ANTHROPIC_KEYS and not use_custom_anthropic:
             continue
-        val = _prompt(f"  {key} — {description}", default=default)
+        val = _prompt(
+            f"  {key} — {description}",
+            default=default,
+            secret=key in _SECRET_ENV_KEYS,
+        )
         if val != default:
             values[key] = val
 
@@ -366,8 +414,7 @@ def _write_env(path: Path, values: dict[str, str]) -> None:
         lines.append(f"{key}={val}")
         lines.append("")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_secret_file(path, "\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +486,7 @@ def cmd_setup(args, cfg: dict) -> None:
             return
 
         merged = {**existing_repos, **new_repos}
-        REPOS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        REPOS_CONFIG_FILE.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        _write_secret_file(REPOS_CONFIG_FILE, json.dumps(merged, indent=2))
         print(f"\nWrote {REPOS_CONFIG_FILE} ({len(merged)} repo(s)).")
 
     # autoswe.env

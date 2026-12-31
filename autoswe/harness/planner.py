@@ -1,10 +1,8 @@
 import asyncio
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 from autoswe.core.config import resolve_harness, resolve_max_turns
-from autoswe.core.constants import GIT_TEXT_ARGS
 from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness import runner
 from autoswe.harness.ask_user_question import make_can_use_tool, post_question_fallback
@@ -14,7 +12,9 @@ from autoswe.harness.runner import HandlerResult
 from autoswe.harness.schemas import PLAN_SCHEMA, output_format_for
 from autoswe.providers.factory import get_tracker
 from autoswe.tracking.comments import _PLAN_RE, _QUESTIONS_RE, normalize_plan_comment
-from autoswe.vcs.worktree import create_worktree, ensure_worktree_unchanged
+from autoswe.vcs.worktree import create_worktree, ensure_worktree_unchanged, get_git_head
+
+_get_git_head = get_git_head
 
 dbg = get_debug_logger()
 
@@ -318,17 +318,6 @@ def _post_and_return(task: dict, comment_body: str, done_content: str, repo_cfg:
         dbg.error("planner: comment failed: %s", e)
 
     return done_content
-
-
-def _get_git_head(wt: Path) -> str | None:
-    """Return git HEAD SHA of the worktree, or None on error."""
-    result = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "HEAD"],
-        capture_output=True, text=True, timeout=10, **GIT_TEXT_ARGS,
-    )
-    if result.returncode == 0:
-        return result.stdout.strip()
-    return None
 
 
 def _plan_session(

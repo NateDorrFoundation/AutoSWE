@@ -7,6 +7,7 @@ All dataclasses and constants are re-exported here for backward compatibility
 — handlers and tests still import from ``autoswe.harness.runner``.
 """
 import asyncio
+import copy
 
 from autoswe.core.logging_utils import get_debug_logger, log
 
@@ -307,7 +308,16 @@ def run(
     else:
         retryable_subtypes = set()
 
+    base_state = (
+        copy.deepcopy(effective_state) if effective_state is not None else None
+    )
+
     for attempt in range(max_retries + 1):
+        if attempt > 0 and effective_state is not None and base_state is not None:
+            # Restore the pre-run snapshot in place so retries start clean
+            # without breaking the shared-dict identity contract (issue #184).
+            effective_state.clear()
+            effective_state.update(copy.deepcopy(base_state))
         try:
             result = asyncio.run(_with_timeout())
         except retryable as e:

@@ -41,6 +41,47 @@ _COMPLETED_OR_TERMINAL_FOR_WATERMARK = COMPLETED_STATUSES | frozenset({"failed",
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _find_allowed_slash_command(
+    comments: tuple,
+    issue_body: str,
+    bot_name: str,
+    creator_login: str = "",
+    *,
+    is_allowed=None,
+):
+    """Find the latest authorized slash command from comments, then issue body.
+
+    When *is_allowed* is provided, unauthorized commands are skipped so a newer
+    unauthorized comment cannot mask an earlier authorized command.
+
+    Returns ((cmd, guidance, branch), author_login, raw_author_login, source_id, suppressed).
+    """
+    suppressed = False
+    for comment in sorted(comments, key=lambda c: c.created_at, reverse=True):
+        if _is_autoswe_bot_comment(comment):
+            continue
+        result = parse_slash_command(comment.body, bot_name=bot_name)
+        if result:
+            slash_cmd, _, _ = result
+            raw_author = getattr(comment, "raw_author_login", "")
+            if is_allowed is not None and not is_allowed(comment.author_login, raw_author):
+                suppressed = True
+                log(f"[DECIDE] skipping unauthorized cmd={slash_cmd} id={comment.id or 0} author={comment.author_login}")
+                continue
+            log(f"[DECIDE] found cmd={slash_cmd} id={comment.id or 0} author={comment.author_login}")
+            return result, comment.author_login, raw_author, comment.id or 0, False
+    result = parse_slash_command(issue_body or "", bot_name=bot_name)
+    if result:
+        slash_cmd, _, _ = result
+        if is_allowed is not None and not is_allowed(creator_login, creator_login):
+            suppressed = True
+            log(f"[DECIDE] skipping unauthorized cmd={slash_cmd} (from issue body) author={creator_login}")
+            return None, None, "", 0, True
+        log(f"[DECIDE] found cmd={slash_cmd} (from issue body)")
+        return result, creator_login, creator_login, 0, False
+    return None, None, "", 0, suppressed
+
+
 def _find_slash_command(
     comments: tuple,
     issue_body: str,
@@ -55,19 +96,27 @@ def _find_slash_command(
     than any real comment ID). raw_author_login is the original login before
     normalization, used for allowlist matching.
     """
-    for comment in sorted(comments, key=lambda c: c.created_at, reverse=True):
-        result = parse_slash_command(comment.body, bot_name=bot_name)
-        if result:
-            slash_cmd, _, _ = result
-            raw_author = getattr(comment, "raw_author_login", "")
-            log(f"[DECIDE] found cmd={slash_cmd} id={comment.id or 0} author={comment.author_login}")
-            return result, comment.author_login, raw_author, comment.id or 0
-    result = parse_slash_command(issue_body or "", bot_name=bot_name)
-    if result:
-        slash_cmd, _, _ = result
-        log(f"[DECIDE] found cmd={slash_cmd} (from issue body)")
-        return result, creator_login, creator_login, 0
-    return None, None, "", 0
+    result, author_login, raw_author_login, source_id, _ = _find_allowed_slash_command(
+        comments, issue_body, bot_name, creator_login
+    )
+    return result, author_login, raw_author_login, source_id
+
+
+def _parse_allowlist(raw: object) -> set[str]:
+    """Normalize an allowlist configured as str, set, list, or tuple."""
+    if not raw:
+        return set()
+    if isinstance(raw, str):
+        return {a.strip().lower() for a in raw.split(",") if a.strip()}
+    if isinstance(raw, (set, frozenset, list, tuple)):
+        return {str(a).strip().lower() for a in raw if str(a).strip()}
+    return {a.strip().lower() for a in str(raw).split(",") if a.strip()}
+
+
+def _resolve_allowlist(cfg: dict, repo_cfg: dict) -> set[str]:
+    """Return the active author allowlist (repo override beats global)."""
+    repo_allowed = _parse_allowlist(repo_cfg.get("allowed_authors", ""))
+    return repo_allowed or _parse_allowlist(cfg.get("ALLOWED_AUTHORS", set()))
 
 
 def _is_author_allowed(
@@ -76,23 +125,18 @@ def _is_author_allowed(
     """Check if an author is allowed to trigger slash commands.
 
     Checks both the normalized ``author_login`` and the raw login
-    (before OWNER/AUTHOR normalization) against the allowlist, so that
-    ``ALLOWED_AUTHORS=Natedorr`` still matches when the comment author
-    has been normalized to ``OWNER``.
+    (before OWNER/AUTHOR normalization) against the allowlist, case-insensitively,
+    so that ``ALLOWED_AUTHORS=Natedorr`` still matches when the comment author
+    has been normalized to ``OWNER`` or differs only in case.
     """
-    allowed_raw = cfg.get("ALLOWED_AUTHORS", set())
-    repo_override = repo_cfg.get("allowed_authors", "")
-    repo_allowed = (
-        {a.strip() for a in str(repo_override).split(",") if a.strip()}
-        if repo_override
-        else set()
-    )
-    active = repo_allowed or allowed_raw
+    active = _resolve_allowlist(cfg, repo_cfg)
     if not active:
         return True
-    if author_login in active:
+    norm_author = (author_login or "").strip().lower()
+    if norm_author and norm_author in active:
         return True
-    return bool(raw_author_login and raw_author_login in active)
+    norm_raw = (raw_author_login or "").strip().lower()
+    return bool(norm_raw and norm_raw in active)
 
 
 def _has_user_reply_after(
@@ -176,15 +220,62 @@ def _has_new_user_comment_after(comments: tuple, after_id: int | str | None) -> 
     )
 
 
-def _elapsed_hours_since(iso_ts: str | None) -> float | None:
+def _elapsed_hours_since(iso_ts: str | None, now: datetime | None = None) -> float | None:
     """Hours elapsed since iso_ts, or None if ts is unset."""
     if not iso_ts:
         return None
     try:
         dt = datetime.fromisoformat(iso_ts)
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 3600
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        current = now if now is not None else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        return (current - dt).total_seconds() / 3600
     except (ValueError, TypeError):
         return None
+
+
+def _check_limit_guard(
+    task: object,
+    cfg: dict,
+    attempt_count: int,
+    triggering_comment_id: int | None,
+    *,
+    check_time: bool = True,
+) -> Action | None:
+    """Return a mark_failed_limit Action if attempts or total hours are exceeded."""
+    if task.guard_blocked:
+        return None
+    max_attempts = cfg.get("MAX_ATTEMPTS", 3)
+    if attempt_count > max_attempts:
+        log(
+            f"[LIMIT] {task.slug} guard fired: attempt_count={attempt_count} > "
+            f"MAX_ATTEMPTS={max_attempts}, first_dispatched_at={task.first_dispatched_at}"
+        )
+        return Action(
+            kind="mark_failed_limit",
+            slug=task.slug,
+            attempt_count=attempt_count,
+            triggering_comment_id=triggering_comment_id,
+            limit_reason="attempts",
+        )
+    if check_time and task.first_dispatched_at:
+        max_total_hours = cfg.get("MAX_TOTAL_HOURS", 2)
+        elapsed = _elapsed_hours_since(task.first_dispatched_at)
+        if elapsed is not None and elapsed > max_total_hours:
+            log(
+                f"[LIMIT] {task.slug} guard fired: elapsed={elapsed:.1f}h > "
+                f"MAX_TOTAL_HOURS={max_total_hours}, first_dispatched_at={task.first_dispatched_at}"
+            )
+            return Action(
+                kind="mark_failed_limit",
+                slug=task.slug,
+                attempt_count=attempt_count,
+                triggering_comment_id=triggering_comment_id,
+                limit_reason="time",
+            )
+    return None
 
 
 def _reset_attempt(task: object, new_count: int, reason: str) -> None:  # type: ignore[type-arg]
@@ -306,7 +397,13 @@ def _handle_reply(
 
     cmd_result = parse_slash_command(reply.body, bot_name=bot_name)
 
-    if dispatch_slash and cmd_result and cmd_result[0] not in ("/skip",):
+    if dispatch_slash and cmd_result:
+        if cmd_result[0] in ("/skip", "/abort"):
+            return Action(
+                kind=_kind_from_command(cmd_result[0]),
+                slug=task.slug,
+                triggering_comment_id=reply.id,
+            )
         reply_branch = cmd_result[2] if len(cmd_result) > 2 else None
         plan_branch = _effective_plan_branch(task, reply_branch, cmd_result[0])
         if cmd_result[0] == "/retry":
@@ -314,6 +411,9 @@ def _handle_reply(
             _reset_attempt(task, new_count, f"reply cmd={cmd_result[0]}")
         else:
             new_count = _next_attempt(task, f"reply cmd={cmd_result[0]}")
+        limit_action = _check_limit_guard(task, cfg, new_count, reply.id)
+        if limit_action is not None:
+            return limit_action
         return Action(
             kind=_kind_from_command(cmd_result[0]),
             slug=task.slug,
@@ -435,14 +535,7 @@ def _check_restart_or_guard(
     #   - If no allowlist is configured, anyone can restart (original behavior).
     if has_new_user and slash_cmd is None:
         # Determine if an allowlist is active
-        active_allowlist = cfg.get("ALLOWED_AUTHORS", set())
-        repo_override = repo_cfg.get("allowed_authors", "")
-        repo_allowed = (
-            {a.strip() for a in str(repo_override).split(",") if a.strip()}
-            if repo_override
-            else set()
-        )
-        allowlist_active = bool(repo_allowed or active_allowlist)
+        allowlist_active = bool(_resolve_allowlist(cfg, repo_cfg))
 
         if allowlist_active:
             # Find the latest new non-bot comment to check its author.
@@ -550,30 +643,9 @@ def _check_restart_or_guard(
         else:
             attempt_count = _next_attempt(task, f"restart cmd={slash_cmd}, max={max_attempts}")
 
-        # Guard: max attempts
-        if attempt_count > max_attempts and not task.guard_blocked:
-            log(f"[LIMIT] {task.slug} guard fired: attempt_count={attempt_count} > MAX_ATTEMPTS={max_attempts}, first_dispatched_at={task.first_dispatched_at}")
-            return Action(
-                kind="mark_failed_limit",
-                slug=task.slug,
-                attempt_count=attempt_count,
-                triggering_comment_id=cmd_id,
-                limit_reason="attempts",
-            )
-
-        # Guard: time limit (checked before failed-task gate)
-        if task.first_dispatched_at and not task.guard_blocked:
-            max_total_hours = cfg.get("MAX_TOTAL_HOURS", 2)
-            elapsed = _elapsed_hours_since(task.first_dispatched_at)
-            if elapsed is not None and elapsed > max_total_hours:
-                log(f"[LIMIT] {task.slug} guard fired: elapsed={elapsed:.1f}h > MAX_TOTAL_HOURS={max_total_hours}, first_dispatched_at={task.first_dispatched_at}")
-                return Action(
-                    kind="mark_failed_limit",
-                    slug=task.slug,
-                    attempt_count=attempt_count,
-                    triggering_comment_id=cmd_id,
-                    limit_reason="time",
-                )
+        limit_action = _check_limit_guard(task, cfg, attempt_count, cmd_id)
+        if limit_action is not None:
+            return limit_action
 
         # /fix and /plan on a failed/error task now RESTART it here instead of
         # the old silent noop (issue #192): the attempt counter has already
@@ -767,18 +839,20 @@ def decide(world: World) -> Action:
     bot_name = cfg.get("BOT_NAME", "autoswe")
     auto_dispatch_new = repo_cfg.get("auto_dispatch_new", False)
 
-    # Find the latest slash command
-    slash_result, cmd_author, cmd_raw_author, cmd_id = _find_slash_command(
-        comments, api.issue.body or "", bot_name, api.issue.creator_login
+    # Find the latest authorized slash command (skipping unauthorized comments
+    # so they cannot mask an earlier authorized command).
+    slash_result, cmd_author, _cmd_raw_author, cmd_id, slash_cmd_suppressed = (
+        _find_allowed_slash_command(
+            comments,
+            api.issue.body or "",
+            bot_name,
+            api.issue.creator_login,
+            is_allowed=lambda author, raw: _is_author_allowed(
+                author or "", cfg, repo_cfg, raw or ""
+            ),
+        )
     )
     slash_cmd, guidance, branch = slash_result if slash_result else (None, None, None)
-
-    # Actor allowlist check
-    slash_cmd_suppressed = False
-    if slash_cmd and not _is_author_allowed(cmd_author or "", cfg, repo_cfg, cmd_raw_author or ""):
-        slash_cmd, guidance, branch = None, None, None
-        slash_result = None
-        slash_cmd_suppressed = True
 
     # ------ Auto re-review after a fix that addressed review findings ------
     # A /fix dispatched from review_failed/review_blocked set rereview_after_fix.
@@ -916,6 +990,9 @@ def decide(world: World) -> Action:
             ):
                 # Re-plan is a restart — carry the attempt counter forward.
                 new_count = _next_attempt(task, f"re-plan branch={branch}")
+                limit_action = _check_limit_guard(task, cfg, new_count, cmd_id)
+                if limit_action is not None:
+                    return limit_action
                 return Action(
                     kind="plan",
                     slug=task.slug,
@@ -948,15 +1025,17 @@ def decide(world: World) -> Action:
                     else:
                         attempt_count = _next_attempt(task, f"cmd={slash_cmd} from planned")
 
-                    if attempt_count > cfg.get("MAX_ATTEMPTS", 3):
-                        log(f"[LIMIT] {task.slug} guard fired: attempt_count={attempt_count} > MAX_ATTEMPTS={cfg.get('MAX_ATTEMPTS', 3)}")
-                        return Action(
-                            kind="mark_failed_limit",
-                            slug=task.slug,
-                            attempt_count=attempt_count,
-                            triggering_comment_id=cmd_id,
-                            limit_reason="attempts",
-                        )
+                    limit_action = _check_limit_guard(
+                        task,
+                        cfg,
+                        attempt_count,
+                        cmd_id,
+                        # Bug #119: /fix (and /retry) after plan approval starts a fresh
+                        # MAX_TOTAL_HOURS clock — users may review a plan for hours.
+                        check_time=slash_cmd not in ("/fix", "/retry"),
+                    )
+                    if limit_action is not None:
+                        return limit_action
 
                     return Action(
                         kind=_kind_from_command(slash_cmd),
@@ -983,13 +1062,23 @@ def decide(world: World) -> Action:
 
     # Pending state — dispatch will handle it
     if status == "pending":
+        if slash_cmd in ("/skip", "/abort"):
+            return Action(
+                kind=_kind_from_command(slash_cmd),
+                slug=task.slug,
+                triggering_comment_id=cmd_id,
+            )
+        attempt_count = task.attempt_count or 1
+        limit_action = _check_limit_guard(task, cfg, attempt_count, cmd_id)
+        if limit_action is not None:
+            return limit_action
         return Action(
             kind=_kind_from_command(slash_cmd),
             slug=task.slug,
             plan_branch=task.plan_branch or branch,
             requested_branch=branch if slash_cmd == "/sync" else None,
             guidance=guidance,
-            attempt_count=task.attempt_count or 1,
+            attempt_count=attempt_count,
             triggering_comment_id=cmd_id,
             resume_session_id=task.session_id,
         )

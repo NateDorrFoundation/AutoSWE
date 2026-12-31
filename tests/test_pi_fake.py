@@ -207,8 +207,8 @@ class TestPiFakeCalls:
         assert call["session_id"] != "source-abc"
         assert call["is_resume"] is False  # --session (resume) is not emitted
 
-    def test_api_key_in_argv_not_env(self):
-        """api_key is emitted as --api-key and NOT guessed into the env."""
+    def test_api_key_in_env_not_argv(self):
+        """api_key is injected via provider env var, never emitted as --api-key."""
         fake = PiFake()
         fake.script_response("ok")
 
@@ -216,7 +216,10 @@ class TestPiFakeCalls:
             "backend": "pi", "model": MODEL, "api_key": "sk-fake-key"}}), fake)
 
         call = fake.calls[0]
-        assert call["api_key"] == "sk-fake-key"
+        assert "api_key" not in call
+        assert "--api-key" not in call["cmd"]
+        assert "sk-fake-key" not in call["cmd"]
+        assert call["spawn_kwargs"]["env"]["ANTHROPIC_API_KEY"] == "sk-fake-key"
 
     def test_system_prompt_flags(self):
         """--system-prompt / --append-system-prompt / --session-dir are recorded."""

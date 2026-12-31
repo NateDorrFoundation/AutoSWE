@@ -34,6 +34,9 @@ _GIT_WRITE_SUBCOMMANDS = frozenset({
 _GIT_FLAGS_WITH_VALUE = frozenset({"-c", "-C", "--exec-path", "--git-dir",
                                    "--work-tree", "--namespace", "--super-prefix"})
 
+# Tools directly denied in read_only (plan) mode.
+_READ_ONLY_DENIED_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+
 # Regex patterns that detect common bash file-mutation commands.
 # Used during the plan phase (read_only=True) to block the agent from
 # bypassing the plan→fix workflow via Bash (e.g. sed -i, echo >>, curl -o).
@@ -44,6 +47,9 @@ _FILE_MUTATING_PATTERNS = [
     r"\btee\s+",                                                           # tee file
     r"(?:^|\s)python\d*\b.*-c.*\bopen\s*\(",                              # python/3 -c "...open(..."
     r"(?:^|\s)python\d*\b.*-c.*\.write\s*\(",                              # python/3 -c "...write(..."
+    r"(?:^|\s)python\d*\b.*-c.*\.write_(?:text|bytes)\s*\(",               # python/3 -c "...write_text/bytes(..."
+    r"\bPath\b.*\.write_(?:text|bytes)\s*\(",                              # Path.write_text( / Path.write_bytes(
+    r"(?:(?:^|[;&|\n(])\s*|(?:\bsudo|\bxargs|\benv|-exec)\s+)(?:\S*[/\\])?(?:rm|mv|cp|chmod|chown|patch)\b",
     r"\bperl\b.*-i\b",                                                     # perl -i
     r"\becho\b.*>>",                                                       # echo >> file
     r"\bcurl\b.*\s-o\b",                                                   # curl -o file
@@ -63,51 +69,140 @@ def _is_file_mutation(cmd: str) -> bool:
     return any(re.search(pat, cmd) for pat in _FILE_MUTATING_PATTERNS)
 
 
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split *cmd* on unquoted shell separators (``&&``, ``||``, ``;``, ``|``, ``\\n``)."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            if i + 1 < n and cmd[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _is_git_executable(token: str) -> bool:
+    """Return True if *token* refers to the git executable (with optional path)."""
+    base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    return base in {"git", "git.exe"}
+
+
+def _git_subcommands(cmd: str) -> list[str]:
+    """Return all git subcommands found across shell segments in *cmd*.
+
+    Splits on unquoted shell separators, skips leading env-var assignments
+    (and optional leading ``env``), matches path-qualified ``git``/``git.exe``,
+    and skips global git flags so things like
+    ``true && /usr/bin/git -c core.autocrlf=input commit -am foo``
+    resolve to ``["commit"]``.
+    """
+    subcommands: list[str] = []
+    for seg in _split_shell_segments(cmd):
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            continue
+        if not tokens:
+            continue
+        i = 0
+        if tokens[i] == "env":
+            i += 1
+        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+            i += 1
+        if i >= len(tokens) or not _is_git_executable(tokens[i]):
+            continue
+        i += 1
+        while i < len(tokens):
+            t = tokens[i]
+            if not t.startswith("-"):
+                subcommands.append(t.lower())
+                break
+            # `-c key=val` / `--exec-path=foo` flags
+            if "=" in t:
+                i += 1
+                continue
+            if t in _GIT_FLAGS_WITH_VALUE:
+                i += 2  # flag + its value
+                continue
+            i += 1  # standalone flag like --no-pager
+    return subcommands
+
+
 def _git_subcommand(cmd: str) -> str | None:
-    """Return the git subcommand for a bash command, or None.
+    """Return the first git subcommand for a bash command, or None.
 
     Skips leading flags between ``git`` and the subcommand so things like
     ``git -c core.autocrlf=input commit -am foo`` resolve to ``commit``
     rather than being misread because the regex stopped at ``-c``.
     """
-    try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-    # Allow leading env-var assignments (``FOO=bar git commit``)
-    i = 0
-    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
-        i += 1
-    if i >= len(tokens) or tokens[i] != "git":
-        return None
-    i += 1
-    while i < len(tokens):
-        t = tokens[i]
-        if not t.startswith("-"):
-            return t.lower()
-        # `-c key=val` / `--exec-path=foo` flags
-        if "=" in t or (t.startswith("--") and "=" in t):
-            i += 1
-            continue
-        if t in _GIT_FLAGS_WITH_VALUE:
-            i += 2  # flag + its value
-            continue
-        i += 1  # standalone flag like --no-pager
-    return None
+    subs = _git_subcommands(cmd)
+    return subs[0] if subs else None
 
 
 def _is_git_write(cmd: str) -> bool:
     """Return True if *cmd* invokes a git subcommand that mutates state."""
-    sub = _git_subcommand(cmd)
-    return sub is not None and sub in _GIT_WRITE_SUBCOMMANDS
+    return any(sub in _GIT_WRITE_SUBCOMMANDS for sub in _git_subcommands(cmd))
 
 
 def _is_git_commit_push(cmd: str) -> bool:
     """Backwards-compat helper. Returns True for git commit/push specifically."""
-    sub = _git_subcommand(cmd)
-    return sub in {"commit", "push", "force-push"}
+    return any(sub in {"commit", "push", "force-push"} for sub in _git_subcommands(cmd))
 
 
 def _is_valid_question_input(input_data: dict) -> bool:
@@ -240,9 +335,10 @@ def make_can_use_tool(
             freeze the sticky progress comment on the question (see
             freeze_progress_on_post). It does NOT post the question — the
             standalone post above is the only comment path.
-        read_only: When True, blocks Write and Edit tools and Bash
-            git write subcommands plus common file-mutation commands (sed -i,
-            shell redirects, tee, python -c with open/write, curl -o, wget, etc.).
+        read_only: When True, blocks Write, Edit, MultiEdit, and NotebookEdit
+            tools and Bash git write subcommands plus common file-mutation
+            commands (sed -i, shell redirects, tee, python -c with open/write,
+            curl -o, wget, etc.).
             TodoWrite and the sub-agent task family (TaskCreate, etc.) are
             allowed — they are progress/orchestration tools that do not mutate
             the repo. Used by plan phase as a safeguard against the CLI exiting
@@ -255,7 +351,7 @@ def make_can_use_tool(
 
     async def can_use_tool(tool_name: str, input_data: Any, context: Any) -> Any:
         if read_only:
-            if tool_name in ("Write", "Edit"):
+            if tool_name in _READ_ONLY_DENIED_TOOLS:
                 return PermissionResultDeny(
                     message="This tool is not available during the planning phase."
                 )

@@ -8,7 +8,7 @@ function-call argument deltas into one complete functionCall at finish_reason
 (required: the CLI's tool loop does not reassemble OpenAI-style deltas itself).
 
 Listen: 127.0.0.1:4001 (override with AGY_PROXY_PORT).
-Upstream: OpenAI-compatible LiteLLM (default http://linux-server1:4000/v1,
+Upstream: OpenAI-compatible LiteLLM (default http://localhost:4000/v1,
 override with AGY_PROXY_UPSTREAM).
 Auth: the upstream key is read ONLY from AGY_PROXY_UPSTREAM_KEY (env /
 EnvironmentFile) — never hardcode it here; keep the real key in a local
@@ -53,7 +53,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-UPSTREAM = os.environ.get("AGY_PROXY_UPSTREAM", "http://linux-server1:4000/v1")
+UPSTREAM = os.environ.get("AGY_PROXY_UPSTREAM", "http://localhost:4000/v1")
 UPSTREAM_KEY = os.environ.get("AGY_PROXY_UPSTREAM_KEY", "")
 PORT = int(os.environ.get("AGY_PROXY_PORT", "4001"))
 BRIDGE_TOKEN = os.environ.get("AGY_BRIDGE_TOKEN", "")

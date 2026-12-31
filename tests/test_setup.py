@@ -1,7 +1,10 @@
 """Tests for autoswe/commands/setup.py."""
 from __future__ import annotations
 
+import io
 import json
+import os
+import stat
 from unittest.mock import MagicMock, patch
 
 from autoswe.commands.setup import (
@@ -9,6 +12,7 @@ from autoswe.commands.setup import (
     _gh_verify,
     _wizard_env,
     _write_env,
+    _write_secret_file,
     cmd_setup,
 )
 
@@ -83,6 +87,92 @@ def test_wizard_env_includes_anthropic_keys_when_custom_endpoint():
 
     prompted_labels = [call.args[0] for call in mock_prompt.call_args_list]
     assert any("ANTHROPIC_API_KEY" in lbl for lbl in prompted_labels)
+
+
+def test_wizard_env_masks_secret_keys():
+    with patch("autoswe.commands.setup._prompt_yes_no", return_value=True):
+        with patch("autoswe.commands.setup._prompt", return_value="") as mock_prompt:
+            _wizard_env()
+
+    secret_by_key = {}
+    for call in mock_prompt.call_args_list:
+        label = call.args[0].strip()
+        key = label.split(" ", 1)[0]
+        secret_by_key[key] = call.kwargs.get("secret", False)
+
+    assert secret_by_key["ANTHROPIC_API_KEY"] is True
+    assert secret_by_key["ANTHROPIC_AUTH_TOKEN"] is True
+    assert secret_by_key["ANTHROPIC_BASE_URL"] is False
+    assert secret_by_key["MAX_CONCURRENT"] is False
+
+
+# ---------------------------------------------------------------------------
+# _write_secret_file
+# ---------------------------------------------------------------------------
+
+def test_write_secret_file_posix_uses_0600(tmp_path):
+    path = tmp_path / "secret.env"
+    buf = io.StringIO()
+    buf.close = MagicMock()
+
+    with patch("autoswe.commands.setup.os.name", "posix"), \
+         patch("autoswe.commands.setup.os.open", return_value=42) as mock_open, \
+         patch("autoswe.commands.setup.os.fdopen", return_value=buf) as mock_fdopen, \
+         patch("autoswe.commands.setup.os.chmod") as mock_chmod:
+        _write_secret_file(path, "KEY=secret\n")
+
+    mock_open.assert_called_once_with(
+        str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+    )
+    mock_fdopen.assert_called_once_with(42, "w", encoding="utf-8")
+    assert buf.getvalue() == "KEY=secret\n"
+    mock_chmod.assert_called_once_with(path, 0o600)
+
+
+def test_write_secret_file_real_posix_mode(tmp_path):
+    if os.name == "nt":
+        return
+    path = tmp_path / "secret.env"
+    _write_secret_file(path, "KEY=secret\n")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    assert mode == 0o600
+
+
+def test_write_env_uses_write_secret_file(tmp_path):
+    path = tmp_path / "autoswe.env"
+    with patch("autoswe.commands.setup._write_secret_file") as mock_write:
+        _write_env(path, {"MAX_CONCURRENT": "2"})
+
+    mock_write.assert_called_once()
+    assert mock_write.call_args.args[0] == path
+    assert "MAX_CONCURRENT=2" in mock_write.call_args.args[1]
+
+
+def test_cmd_setup_uses_write_secret_file_for_repos_json(tmp_path, monkeypatch):
+    repos_file = tmp_path / "repos.json"
+    monkeypatch.setattr("autoswe.commands.setup.REPOS_CONFIG_FILE", repos_file)
+    monkeypatch.setattr("autoswe.commands.setup._ENV_FILE", tmp_path / "autoswe.env")
+
+    new_entry = {
+        "owner/repo": {
+            "provider": "github",
+            "base_branch": "main",
+            "pat": "ghp_test",
+            "auto_dispatch_new": False,
+        }
+    }
+
+    with patch("autoswe.commands.setup._prompt_choice", return_value="github"), \
+         patch("autoswe.commands.setup._wizard_github", return_value=new_entry), \
+         patch("autoswe.commands.setup._wizard_env", return_value={}), \
+         patch("autoswe.commands.setup._write_env"), \
+         patch("autoswe.commands.setup._prompt_yes_no", return_value=False), \
+         patch("autoswe.commands.setup._write_secret_file") as mock_write:
+        cmd_setup(_make_args(), cfg={})
+
+    mock_write.assert_called_once()
+    assert mock_write.call_args.args[0] == repos_file
+    assert json.loads(mock_write.call_args.args[1]) == new_entry
 
 
 # ---------------------------------------------------------------------------

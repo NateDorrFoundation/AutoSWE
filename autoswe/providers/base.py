@@ -53,6 +53,7 @@ class NormalizedComment:
     raw_author_login: str = ""  # original login before normalization (for allowlist)
     id: int | None = None       # provider's comment ID
     is_bot: bool = False        # set by adapter from bot_comment_ids membership
+    body_normalized: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass
@@ -282,6 +283,13 @@ class VCSProvider(Protocol):
     def clone_url(self) -> str:
         """Return the full clone URL (with auth)."""
 
+    def format_pr_ref(self, pr_url: str, number: int | None) -> str:
+        """Return the PR reference to embed in a posted comment.
+
+        GitHub returns the clickable URL; Azure returns the ``!N`` short-link
+        when the number is known.
+        """
+
     def branch_name(self, issue_number: int) -> str:
         """Return the branch name for an issue — the single source of the
         branch convention for the whole codebase."""
@@ -295,8 +303,15 @@ class VCSProvider(Protocol):
         base: str,
         title: str,
         body: str,
+        *,
+        link_issue: bool = True,
     ) -> PRResult:
-        """Open a pull request. Returns PR info or raises on failure."""
+        """Open a pull request. Returns PR info or raises on failure.
+
+        When *link_issue* is ``False`` (e.g. ``/catchup`` PRs targeting a
+        downstream branch rather than closing a control issue), providers
+        that attach issue/work-item links at PR-creation time omit them.
+        """
 
     def link_branch_to_issue(
         self,

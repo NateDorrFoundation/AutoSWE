@@ -1067,7 +1067,7 @@ class TestReadOnlyBehavioralParity:
 
         with patch("autoswe.harness.planner.create_worktree", return_value=wt):
             with patch("autoswe.harness.planner._find_latest_plan_file", return_value=None):
-                with patch("autoswe.tracking.api._fetch_comments", return_value=[]):
+                with patch("autoswe.providers.github.api._fetch_comments", return_value=[]):
                     with patch(
                         "autoswe.harness.planner.resolve_harness", return_value=harness
                     ):

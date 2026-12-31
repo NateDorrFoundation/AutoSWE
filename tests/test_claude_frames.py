@@ -550,3 +550,241 @@ def test_small_non_task_tool_result_passes_through_unchanged():
     }
     raw = json.dumps(frame)
     assert sanitize_ndjson_frame(raw) == raw
+
+
+def test_post_tool_use_bound_tool_output_second_pass_within_limit():
+    """When 64 KiB per-string truncation still exceeds FRAME_LIMIT_BYTES, bound further."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # 40 strings * 70 KiB each: after 64 KiB pass -> 2.5 MiB (> 1 MiB limit);
+    # after 32 KiB pass -> 1.25 MiB (> 1 MiB limit); after limit=0 -> empty strings.
+    response = {f"k{i}": "x" * (70 * 1024) for i in range(40)}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_1", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert isinstance(updated, dict)
+    assert set(updated.keys()) == set(response.keys())
+    serialized = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8", errors="surrogatepass")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_many_short_strings_exceeding_frame_limit():
+    """Even when no single string exceeds 64 KiB, oversized aggregate output is bounded."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # 40 strings * 30 KiB each (~1.2 MiB total), none exceeding 64 KiB.
+    response = {"items": ["y" * (30 * 1024) for _ in range(40)]}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_2", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert isinstance(updated, dict)
+    assert len(updated["items"]) == 40
+    serialized = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8", errors="surrogatepass")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_container_overhead_uses_placeholder():
+    """When container/key overhead cannot fit even with limit=0, return truncation marker."""
+    from autoswe.harness.backends.claude_code import (
+        _TASK_OUTPUT_TRUNCATION_MARKER,
+        _post_tool_use_bound_tool_output,
+    )
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # Key names alone exceed FRAME_LIMIT_BYTES (1 MiB) even with empty values.
+    response = {f"key_{i:06d}_padding": "" for i in range(60_000)}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_3", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert updated == _TASK_OUTPUT_TRUNCATION_MARKER
+    assert len(updated.encode("utf-8")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_small_and_non_serializable_noop():
+    """Small unchanged and non-serializable tool responses still return {}."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+
+    assert (
+        asyncio.run(
+            _post_tool_use_bound_tool_output(
+                {"tool_response": {"stdout": "ok"}}, "tu_4", None
+            )
+        )
+        == {}
+    )
+    assert (
+        asyncio.run(
+            _post_tool_use_bound_tool_output(
+                {"tool_response": {"bad": object()}}, "tu_5", None
+            )
+        )
+        == {}
+    )
+
+
+def test_post_tool_use_control_request_prebounded_preserves_hook_update():
+    """PostToolUse control_request frames >2 MiB sanitize and still emit updatedToolOutput."""
+    from autoswe.harness.backends.claude_code import (
+        _post_tool_use_bound_task_output,
+        _post_tool_use_bound_tool_output,
+    )
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    big = "x" * (1_200_000)
+    task_frame = {
+        "type": "control_request",
+        "request_id": "req-task",
+        "request": {
+            "subtype": "hook_callback",
+            "callback_id": "hook_0",
+            "tool_use_id": "tu_task",
+            "input": {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "TaskOutput",
+                "tool_response": {"task_id": "t1", "output": big, "result": big},
+            },
+        },
+    }
+    raw_task = json.dumps(task_frame)
+    assert len(raw_task.encode("utf-8")) > 2 * 1024 * 1024
+    sanitized_task = sanitize_ndjson_frame(raw_task)
+    assert len(sanitized_task.encode("utf-8")) <= FRAME_LIMIT_BYTES
+    parsed_task = json.loads(sanitized_task)
+    hook_input_task = parsed_task["request"]["input"]
+    assert hook_input_task.get("_autoswe_prebounded") is True
+    hook_res_task = asyncio.run(
+        _post_tool_use_bound_task_output(hook_input_task, "tu_task", None)
+    )
+    assert hook_res_task["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "updatedToolOutput" in hook_res_task["hookSpecificOutput"]
+
+    read_frame = {
+        "type": "control_request",
+        "request_id": "req-read",
+        "request": {
+            "subtype": "hook_callback",
+            "callback_id": "hook_1",
+            "tool_use_id": "tu_read",
+            "input": {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_response": {"content": "r" * (1_500_000)},
+            },
+        },
+    }
+    raw_read = json.dumps(read_frame)
+    sanitized_read = sanitize_ndjson_frame(raw_read)
+    assert len(sanitized_read.encode("utf-8")) <= FRAME_LIMIT_BYTES
+    parsed_read = json.loads(sanitized_read)
+    hook_input_read = parsed_read["request"]["input"]
+    assert hook_input_read.get("_autoswe_prebounded") is True
+    hook_res_read = asyncio.run(
+        _post_tool_use_bound_tool_output(hook_input_read, "tu_read", None)
+    )
+    assert hook_res_read["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "updatedToolOutput" in hook_res_read["hookSpecificOutput"]
+
+
+def test_agent_tool_use_result_content_and_prompt_sanitized():
+    """Agent tool_use_result with oversized content[] and prompt sanitizes under limit."""
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    task_ids: set[str] = set()
+    use_frame = json.dumps({
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "id": "tu_agent", "name": "Agent", "input": {}}]
+        },
+    })
+    assert sanitize_ndjson_frame(use_frame, task_tool_ids=task_ids) == use_frame
+    assert "tu_agent" in task_ids
+
+    res_frame = json.dumps({
+        "type": "user",
+        "message": {
+            "content": [{"type": "tool_result", "tool_use_id": "tu_agent", "content": "ok"}]
+        },
+        "tool_use_result": {
+            "prompt": "p" * 200_000,
+            "content": [{"type": "text", "text": "a" * 1_500_000}],
+        },
+    })
+    sanitized = sanitize_ndjson_frame(res_frame, task_tool_ids=task_ids)
+    assert len(sanitized.encode("utf-8")) <= FRAME_LIMIT_BYTES
+    parsed = json.loads(sanitized)
+    assert len(parsed["tool_use_result"]["prompt"].encode("utf-8")) <= 32 * 1024
+    assert len(parsed["tool_use_result"]["content"][0]["text"].encode("utf-8")) <= 32 * 1024
+
+
+def test_task_shaped_oversized_metadata_fallback():
+    """Task-shaped tool_use_result with small output + huge metadata fits under limit."""
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    frame = json.dumps({
+        "type": "user",
+        "tool_use_result": {
+            "task_id": "t-meta",
+            "output": "small",
+            "result": "small",
+            "metadata": {"blob": "m" * 1_200_000},
+        },
+    })
+    sanitized = sanitize_ndjson_frame(frame)
+    assert len(sanitized.encode("utf-8")) <= FRAME_LIMIT_BYTES
+    parsed = json.loads(sanitized)
+    assert parsed["tool_use_result"]["output"] == "small"
+    assert len(parsed["tool_use_result"]["metadata"]["blob"].encode("utf-8")) <= 32 * 1024
+
+
+def test_sanitizing_transport_wraps_real_subprocess_cli_reader_over_2mib():
+    """Real SubprocessCLITransport._read_messages_impl() reads >2 MiB frames via _SanitizingTransport."""
+    sdk_cli = pytest.importorskip("claude_agent_sdk._internal.transport.subprocess_cli")
+    sdk_types = pytest.importorskip("claude_agent_sdk.types")
+
+    SubprocessCLITransport = sdk_cli.SubprocessCLITransport
+    ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+
+    big = "x" * (1_200_000)
+    raw_line = (
+        json.dumps(
+            {
+                "type": "user",
+                "tool_use_result": {
+                    "task_id": "t-real",
+                    "output": big,
+                    "result": big,
+                },
+            }
+        )
+        + "\n"
+    )
+    assert len(raw_line.encode("utf-8")) > 2 * 1024 * 1024
+
+    class _DummyProcess:
+        async def wait(self):
+            return 0
+
+    inner = SubprocessCLITransport(prompt="hi", options=ClaudeAgentOptions())
+    inner._process = _DummyProcess()
+    inner._max_buffer_size = FRAME_LIMIT_BYTES
+    # Split across chunks to exercise _LineFramer + _SanitizingReceiveStream together.
+    mid = len(raw_line) // 2
+    inner._stdout_stream = _FakeReceiveStream([raw_line[:mid], raw_line[mid:]])
+    inner._ready = True
+
+    transport = _SanitizingTransport(inner)
+
+    async def _run():
+        return [msg async for msg in transport.read_messages()]
+
+    messages = asyncio.run(_run())
+    assert len(messages) == 1
+    tur = messages[0]["tool_use_result"]
+    assert len(tur["output"].encode("utf-8")) <= TASK_FIELD_LIMIT_BYTES
+    assert tur["result"] == TASK_OUTPUT_DUPLICATE_MARKER
+

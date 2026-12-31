@@ -2248,3 +2248,135 @@ def test_catchup_success_does_not_set_last_good_session_id():
 
     assert patch["autoswe_status"] == "caught_up"
     assert "last_good_session_id" not in patch
+
+
+# ---------------------------------------------------------------------------
+# plan_branch vs work branch (review item 1.6)
+# ---------------------------------------------------------------------------
+
+
+def test_completion_comment_links_work_branch_not_plan_branch():
+    """Completion comment branch link must point to the pushed work branch,
+    not plan_branch (the target/base branch pinned by --branch)."""
+    from autoswe.orch.types import ApiState, TaskState, World
+    from autoswe.providers.base import NormalizedIssue
+
+    issue = NormalizedIssue(
+        number=42, title="Bug", body="Issue body",
+        owner="o", repo="r", state="open",
+    )
+    api = ApiState(issue=issue, comments=())
+    task = TaskState(
+        slug="gh:o_r_42", owner="o", repo="r", issue_number=42,
+        title="Bug", body="Issue body",
+        status="fixing", plan_branch="develop", base_branch="main",
+        attempt_count=1, first_dispatched_at=None,
+        last_dispatched_command="/fix", last_dispatched_command_id=1,
+        last_consumed_reply_id=1, session_id="s-fix",
+        pr_number=None, guard_blocked=False, gh_closed=False,
+        pending_command=None, pending_guidance=None, pending_user_reply=None,
+    )
+    world = World(
+        api=api, task=task, cfg=_default_cfg(),
+        repo_cfg={"pat": "tok", "owner": "o", "repo": "r", "provider": "github"},
+    )
+    action = Action(
+        kind="fix", slug="gh:o_r_42",
+        triggering_comment_id=2, attempt_count=1,
+    )
+    result = DispatchResult(
+        done_content="DONE_SUMMARY\tFixed the bug\tabc123",
+        cost_usd=1.0, duration_seconds=60, session_id="s-fix",
+    )
+
+    effects = emit(action, result, world)
+    comments = [e.body for e in effects if e.kind == "post_comment"]
+    assert len(comments) == 1
+    assert "autoswe/issue-42" in comments[0]
+    assert "tree/develop" not in comments[0]
+    assert "Branch: develop" not in comments[0]
+
+
+def test_test_failed_comment_links_work_branch_not_plan_branch():
+    """test_failed comment branch link must point to the pushed work branch,
+    not plan_branch (the target/base branch pinned by --branch)."""
+    from autoswe.orch.types import ApiState, TaskState, World
+    from autoswe.providers.base import NormalizedIssue
+
+    issue = NormalizedIssue(
+        number=42, title="Bug", body="Issue body",
+        owner="o", repo="r", state="open",
+    )
+    api = ApiState(issue=issue, comments=())
+    task = TaskState(
+        slug="gh:o_r_42", owner="o", repo="r", issue_number=42,
+        title="Bug", body="Issue body",
+        status="fixing", plan_branch="develop", base_branch="main",
+        attempt_count=1, first_dispatched_at=None,
+        last_dispatched_command="/fix", last_dispatched_command_id=1,
+        last_consumed_reply_id=1, session_id="s-fix",
+        pr_number=None, guard_blocked=False, gh_closed=False,
+        pending_command=None, pending_guidance=None, pending_user_reply=None,
+    )
+    world = World(
+        api=api, task=task, cfg=_default_cfg(),
+        repo_cfg={"pat": "tok", "owner": "o", "repo": "r", "provider": "github"},
+    )
+    action = Action(
+        kind="fix", slug="gh:o_r_42",
+        triggering_comment_id=2, attempt_count=1,
+    )
+    result = DispatchResult(
+        done_content="TESTS_FAILED\tAssertionError: boom\tabc123",
+        cost_usd=1.0, duration_seconds=60, session_id="s-fix",
+    )
+
+    effects = emit(action, result, world)
+    comments = [e.body for e in effects if e.kind == "post_comment"]
+    assert len(comments) == 1
+    assert "autoswe/issue-42" in comments[0]
+    assert "tree/develop" not in comments[0]
+    assert "Branch: develop" not in comments[0]
+
+
+def test_auto_create_pr_uses_action_plan_branch_on_first_dispatch():
+    """On first dispatch with /fix --branch feature-x (task.plan_branch is None),
+    auto-create PR must target action.plan_branch instead of base_branch."""
+    from autoswe.orch.types import ApiState, TaskState, World
+    from autoswe.providers.base import NormalizedIssue
+
+    issue = NormalizedIssue(
+        number=42, title="Bug", body="Issue body",
+        owner="o", repo="r", state="open",
+    )
+    api = ApiState(issue=issue, comments=())
+    task = TaskState(
+        slug="gh:o_r_42", owner="o", repo="r", issue_number=42,
+        title="Bug", body="Issue body",
+        status=None, plan_branch=None, base_branch="main",
+        attempt_count=0, first_dispatched_at=None,
+        last_dispatched_command=None, last_dispatched_command_id=None,
+        last_consumed_reply_id=None, session_id=None,
+        pr_number=None, guard_blocked=False, gh_closed=False,
+        pending_command=None, pending_guidance=None, pending_user_reply=None,
+    )
+    cfg = _default_cfg()
+    cfg["AUTO_CREATE_PR"] = True
+    world = World(api=api, task=task, cfg=cfg, repo_cfg={"pat": "tok"})
+
+    action = Action(
+        kind="fix", slug="gh:o_r_42",
+        plan_branch="feature-x",
+        triggering_comment_id=2,
+        attempt_count=1,
+    )
+    result = DispatchResult(
+        done_content="DONE_SUMMARY\tFixed the bug\tabc123",
+        cost_usd=1.0, duration_seconds=60, session_id="s-fix",
+    )
+
+    effects = emit(action, result, world)
+    pr_effects = [e for e in effects if e.kind == "create_pr"]
+    assert len(pr_effects) == 1
+    assert pr_effects[0].pr_base == "feature-x"
+    assert pr_effects[0].pr_head == "autoswe/issue-42"

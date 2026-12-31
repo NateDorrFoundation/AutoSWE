@@ -40,7 +40,7 @@ def _patch_worktree(tmp_path):
             yield tmp_path
 
 
-FETCH_COMMENTS_PATCH = patch("autoswe.tracking.api._fetch_comments", return_value=[])
+FETCH_COMMENTS_PATCH = patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +469,7 @@ def test_run_review_includes_plan_from_comments(tmp_path, mock_gh_post_comment):
 
     with _patch_worktree(tmp_path):
         with patch("autoswe.harness.reviewer._run_git", return_value="stat"):
-            with patch("autoswe.tracking.api._fetch_comments", return_value=[
+            with patch("autoswe.providers.github.api._fetch_comments", return_value=[
                 {"body": "## Plan\n\nStep 1: Fix the bug\nStep 2: Add tests",
                  "created_at": "2026-01-01T01:00:00Z",
                  "user": {"login": "autoswe[bot]", "id": 1, "type": "Bot"},

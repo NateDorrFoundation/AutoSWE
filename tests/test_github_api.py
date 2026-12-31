@@ -1,4 +1,4 @@
-"""Tests for autoswe.tracking.api — HTTP layer with urllib mocked."""
+"""Tests for autoswe.providers.github.api — HTTP layer with urllib mocked."""
 
 import json
 import urllib.error
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from autoswe.tracking.api import _gh_request, gh_get_all
+from autoswe.providers.github.api import _gh_request, gh_get_all
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -26,7 +26,7 @@ def make_response(body: dict, status: int = 200, headers: dict | None = None):
     return resp
 
 
-def make_http_error(code: int, headers: dict | None = None):
+def make_http_error(code: int, headers: dict | None = None, body: bytes | None = None):
     hdr = MagicMock()
     hdr.get = lambda k, d=None: (headers or {}).get(k, d)
     err = urllib.error.HTTPError(
@@ -34,7 +34,7 @@ def make_http_error(code: int, headers: dict | None = None):
         code=code,
         msg="error",
         hdrs=hdr,
-        fp=BytesIO(b'{"message":"error"}'),
+        fp=BytesIO(b'{"message":"error"}' if body is None else body),
     )
     return err
 
@@ -128,7 +128,7 @@ def test_gh_request_retries_on_500(mocker):
 def test_gh_get_all_single_page():
     """Returns all items when fewer than per_page results."""
     items = [{"id": i} for i in range(5)]
-    with patch("autoswe.tracking.api.gh_get", return_value=items):
+    with patch("autoswe.providers.github.api.gh_get", return_value=items):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert result == items
 
@@ -143,7 +143,7 @@ def test_gh_get_all_stops_on_empty_page():
         call_count["n"] += 1
         return result
 
-    with patch("autoswe.tracking.api.gh_get", side_effect=fake_get):
+    with patch("autoswe.providers.github.api.gh_get", side_effect=fake_get):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert len(result) == 100
 
@@ -160,7 +160,7 @@ def test_gh_get_all_stops_when_less_than_100():
         call_count["n"] += 1
         return result
 
-    with patch("autoswe.tracking.api.gh_get", side_effect=fake_get):
+    with patch("autoswe.providers.github.api.gh_get", side_effect=fake_get):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert len(result) == 147
 
@@ -200,7 +200,7 @@ def test_gh_request_dns_failure():
 
 def test_gh_get_all_empty_result():
     """Returns empty list when no results."""
-    with patch("autoswe.tracking.api.gh_get", return_value=[]):
+    with patch("autoswe.providers.github.api.gh_get", return_value=[]):
         result = gh_get_all("/repos/o/r/issues", "tok")
     assert result == []
 
@@ -213,7 +213,10 @@ def test_gh_request_403_with_reset_header_retries(mocker):
     import time
 
     future_reset = int(time.time()) + 3600
-    err = make_http_error(403, headers={"X-RateLimit-Reset": str(future_reset)})
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(future_reset), "X-RateLimit-Remaining": "0"},
+    )
     ok = make_response({"ok": True})
     call_count = {"n": 0}
 
@@ -236,7 +239,10 @@ def test_gh_request_403_reset_in_past_raises(mocker):
     import time
 
     past_reset = int(time.time()) - 100
-    err = make_http_error(403, headers={"X-RateLimit-Reset": str(past_reset)})
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(past_reset), "X-RateLimit-Remaining": "0"},
+    )
     mocker.patch("urllib.request.urlopen", side_effect=err)
     mocker.patch("time.sleep")
 
@@ -358,7 +364,10 @@ def test_gh_request_403_primary_path_unaffected(mocker):
     import time
 
     future_reset = int(time.time()) + 3600
-    err = make_http_error(403, headers={"X-RateLimit-Reset": str(future_reset)})
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(future_reset), "X-RateLimit-Remaining": "0"},
+    )
     ok = make_response({"ok": True})
     call_count = {"n": 0}
 
@@ -376,3 +385,114 @@ def test_gh_request_403_primary_path_unaffected(mocker):
     assert call_count["n"] == 2
     # Primary path: sleep to reset (>= 60s floor), not the retry-after path.
     assert mock_sleep.call_args_list[0].args[0] >= 60
+
+
+def test_gh_request_403_permission_error_with_remaining_raises_immediately(mocker):
+    """403 with X-RateLimit-Remaining > 0 is a permission error, not a rate limit."""
+    import time
+
+    future_reset = int(time.time()) + 3600
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(future_reset), "X-RateLimit-Remaining": "4999"},
+        body=b'{"message":"Resource not accessible by integration"}',
+    )
+    mock_open = mocker.patch("urllib.request.urlopen", side_effect=err)
+    mock_sleep = mocker.patch("time.sleep")
+
+    with pytest.raises(RuntimeError, match="403"):
+        _gh_request("GET", "/user", "tok", max_retries=3)
+
+    assert mock_open.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_gh_request_403_no_remaining_no_rate_limit_body_raises_immediately(mocker):
+    """403 with future reset, no Remaining header, and no rate-limit body raises immediately."""
+    import time
+
+    future_reset = int(time.time()) + 3600
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(future_reset)},
+        body=b'{"message":"Must have admin rights to Repository."}',
+    )
+    mock_open = mocker.patch("urllib.request.urlopen", side_effect=err)
+    mock_sleep = mocker.patch("time.sleep")
+
+    with pytest.raises(RuntimeError, match="403"):
+        _gh_request("GET", "/user", "tok", max_retries=3)
+
+    assert mock_open.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_gh_request_403_rate_limit_body_retries_without_remaining_header(mocker):
+    """403 with 'API rate limit exceeded' in body retries even without Remaining header."""
+    import time
+
+    future_reset = int(time.time()) + 120
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(future_reset)},
+        body=b'{"message":"API rate limit exceeded for user."}',
+    )
+    ok = make_response({"ok": True})
+    call_count = {"n": 0}
+
+    def side_effect(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] < 2:
+            raise err
+        return ok
+
+    mocker.patch("urllib.request.urlopen", side_effect=side_effect)
+    mock_sleep = mocker.patch("time.sleep")
+
+    result = _gh_request("GET", "/user", "tok", max_retries=2)
+    assert result == {"ok": True}
+    assert call_count["n"] == 2
+    mock_sleep.assert_called_once()
+
+
+def test_gh_request_403_far_future_reset_clamped_to_max(mocker):
+    """403 primary rate limit with far-future X-RateLimit-Reset clamps sleep to 3600.0."""
+    import time
+
+    far_future_reset = int(time.time()) + 999999
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": str(far_future_reset), "X-RateLimit-Remaining": "0"},
+    )
+    ok = make_response({"ok": True})
+    call_count = {"n": 0}
+
+    def side_effect(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] < 2:
+            raise err
+        return ok
+
+    mocker.patch("urllib.request.urlopen", side_effect=side_effect)
+    mock_sleep = mocker.patch("time.sleep")
+
+    result = _gh_request("GET", "/user", "tok", max_retries=2)
+    assert result == {"ok": True}
+    assert call_count["n"] == 2
+    assert mock_sleep.call_args_list[0].args[0] == 3600.0
+
+
+def test_gh_request_403_non_numeric_reset_raises_immediately(mocker):
+    """403 with Remaining=0 and non-numeric X-RateLimit-Reset raises RuntimeError immediately."""
+    err = make_http_error(
+        403,
+        headers={"X-RateLimit-Reset": "invalid", "X-RateLimit-Remaining": "0"},
+    )
+    mock_open = mocker.patch("urllib.request.urlopen", side_effect=err)
+    mock_sleep = mocker.patch("time.sleep")
+
+    with pytest.raises(RuntimeError, match="403"):
+        _gh_request("GET", "/user", "tok", max_retries=3)
+
+    assert mock_open.call_count == 1
+    mock_sleep.assert_not_called()

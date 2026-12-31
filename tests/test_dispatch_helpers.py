@@ -307,7 +307,7 @@ def test_sync_returns_done_summary_format(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -353,7 +353,7 @@ def test_sync_uses_plan_branch_as_sync_target(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -396,7 +396,7 @@ def test_sync_falls_back_to_base_branch_without_plan_branch(tmp_path, monkeypatc
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         })
@@ -442,7 +442,7 @@ def test_run_sync_ignores_work_branch_plan_branch(tmp_path, monkeypatch):
     sync_args = []
     monkeypatch.setattr(
         worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "abc1234", "changed": True,
         },
@@ -484,7 +484,7 @@ def test_run_sync_conflict_passes_resolved_base_to_resolver(tmp_path, monkeypatc
     sync_args = []
     monkeypatch.setattr(
         worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -531,7 +531,7 @@ def test_run_fix_pre_dispatch_sync_uses_plan_branch(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
     sync_args = []
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: sync_args.append(b) or {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": sync_args.append(b) or {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "def5678", "changed": True,
         })
@@ -660,7 +660,7 @@ def test_run_sync_conflict_invokes_resolver(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -713,7 +713,7 @@ def test_run_sync_conflict_resolver_failed_returns_failed(tmp_path, monkeypatch)
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -759,7 +759,7 @@ def test_run_sync_rebase_conflict_skips_resolver(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"], "rebase": True,
             "error": "rebase conflict",
@@ -818,7 +818,7 @@ def test_run_fix_pre_dispatch_sync_on_conflict_proceeds_to_fix(tmp_path, monkeyp
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": False, "conflict": True, "branch": "autoswe/issue-1",
             "ahead": 0, "conflict_files": ["src/main.py"],
             "error": "merge conflict",
@@ -871,7 +871,7 @@ def test_run_fix_pre_dispatch_sync_clean_proceeds_to_fix(tmp_path, monkeypatch):
                         lambda o, r, n, c, p="github": wt_dir)
 
     monkeypatch.setattr(worktree_mod, "sync_branch",
-        lambda wt, o, r, n, b, p="github", cfg=None: {
+        lambda wt, o, r, n, b, p="github", cfg=None, token="": {
             "synced": True, "conflict": False, "branch": "autoswe/issue-1",
             "ahead": 2, "commit_sha": "def5678", "changed": True,
         })
@@ -2051,6 +2051,145 @@ def test_dispatch_fix_still_sets_running_label(running_dir, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Pure actions must not create orphaned progress comments; welcomes skip bots
+# ---------------------------------------------------------------------------
+
+
+def test_dispatch_pure_action_no_post_comment_skips_progress_comment(running_dir, monkeypatch):
+    """Pure action without post_comment (e.g. skip) must not post a progress
+    comment or set _comment_id / _minimal_posting / progress_comment_id."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.orch.types import Action
+
+    _patch_dispatch_internals(monkeypatch)
+
+    slug = "gh:owner_repo_1"
+    pt, entry = _make_poll_task(slug, None)
+    queue = {slug: entry}
+    tracker = _CapturingTracker()
+    action = Action(kind="skip", slug=slug)
+
+    loop_mod._dispatch_task(
+        pt, action, tracker, {"provider": "github"}, "github", {}, queue, "2026-01-01T00:00:00Z",
+    )
+
+    assert tracker.posts == []
+    assert tracker.updates == []
+    assert "_comment_id" not in queue[slug]
+    assert "_minimal_posting" not in queue[slug]
+    assert "progress_comment_id" not in queue[slug]
+
+
+def test_dispatch_pure_action_with_post_comment_posts_directly(running_dir, monkeypatch):
+    """Pure action with post_comment (e.g. abort) must not post a 'Dispatching'
+    progress comment first; it posts the effect comment directly via
+    apply_effect and records its ID in bot_comment_ids."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.orch.types import Action, Effect
+
+    _patch_dispatch_internals(monkeypatch)
+    monkeypatch.setattr(
+        loop_mod,
+        "emit",
+        lambda *a, **k: [Effect(kind="post_comment", body="Task aborted.")],
+    )
+
+    slug = "gh:owner_repo_1"
+    pt, entry = _make_poll_task(slug, "planned")
+    queue = {slug: entry}
+    tracker = _CapturingTracker()
+    action = Action(kind="abort", slug=slug)
+
+    loop_mod._dispatch_task(
+        pt, action, tracker, {"provider": "github"}, "github", {}, queue, "2026-01-01T00:00:00Z",
+    )
+
+    assert len(tracker.posts) == 1
+    assert tracker.posts[0]["body"] == "Task aborted."
+    assert tracker.updates == []
+    assert tracker.posts[0]["id"] in queue[slug]["bot_comment_ids"]
+    assert "_comment_id" not in queue[slug]
+    assert "_minimal_posting" not in queue[slug]
+    assert "progress_comment_id" not in queue[slug]
+
+
+def test_post_pending_welcomes_ignores_bot_comments(monkeypatch):
+    """_post_pending_welcomes skips bot comments when scanning for slash commands."""
+    import autoswe.orch.loop as loop_mod
+    from autoswe.providers.base import NormalizedComment
+    from autoswe.tracking.comments import BOT_MARKER
+
+    comments = [
+        NormalizedComment(
+            body=f"Try posting:\n/fix\n{BOT_MARKER}",
+            created_at="2026-01-03T00:00:00Z",
+            author_login="alice",
+            id=12,
+            is_bot=False,
+        ),
+        NormalizedComment(
+            body="/review",
+            created_at="2026-01-02T00:00:00Z",
+            author_login="BOT",
+            id=11,
+            is_bot=True,
+        ),
+        NormalizedComment(
+            body="/plan with tests",
+            created_at="2026-01-01T00:00:00Z",
+            author_login="alice",
+            id=10,
+            is_bot=False,
+        ),
+    ]
+
+    class _WelcomeTracker:
+        def __init__(self):
+            self.posts = []
+
+        def fetch_comments(self, issue_num):
+            return comments
+
+        def post_comment(self, issue_num, body):
+            self.posts.append(body)
+            return 777
+
+    tracker = _WelcomeTracker()
+    seen = {}
+
+    monkeypatch.setattr(loop_mod, "build_repo_cfg", lambda *a, **k: {"provider": "github"})
+    monkeypatch.setattr(loop_mod, "get_tracker", lambda _rc: tracker)
+    monkeypatch.setattr(loop_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        loop_mod,
+        "_build_welcome_comment",
+        lambda slash_cmd, guidance, slug, bot_name="autoswe": (
+            seen.update({"cmd": slash_cmd, "guidance": guidance}) or "welcome"
+        ),
+    )
+
+    queue = {
+        "gh:owner_repo_1": {
+            "id": "gh:owner_repo_1",
+            "owner": "owner",
+            "repo": "repo",
+            "issue_number": 1,
+            "provider": "github",
+            "body": "",
+            "bot_comment_ids": [],
+            "suppress_welcome": False,
+        }
+    }
+
+    loop_mod._post_pending_welcomes(queue, {}, {}, "autoswe", False, active_slugs={"gh:owner_repo_1"})
+
+    assert seen == {"cmd": "/plan", "guidance": "tests"}
+    assert len(tracker.posts) == 1
+    assert queue["gh:owner_repo_1"]["welcome_comment_id"] == 777
+    assert 777 in queue["gh:owner_repo_1"]["bot_comment_ids"]
+
+
+# ---------------------------------------------------------------------------
 # F-22: credential-bearing URLs must not appear in posted comments
 # ---------------------------------------------------------------------------
 
@@ -2095,7 +2234,7 @@ def test_f22_dispatch_error_comment_redacts_pat(monkeypatch):
 
     # Patch gh_post so we capture what would actually be posted to GitHub.
     posted: list[dict] = []
-    import autoswe.tracking.api as gh_api
+    import autoswe.providers.github.api as gh_api
 
     def fake_gh_post(path: str, token: str, body: dict, **kw):
         posted.append(body)
@@ -2129,7 +2268,7 @@ def test_f22_failed_sync_comment_redacts_pat(monkeypatch):
     assert pat in body
 
     posted: list[dict] = []
-    import autoswe.tracking.api as gh_api
+    import autoswe.providers.github.api as gh_api
 
     def fake_gh_post(path: str, token: str, body: dict, **kw):
         posted.append(body)

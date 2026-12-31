@@ -7,6 +7,7 @@ import pytest
 
 from autoswe.commands.parser import parse_catchup_args, parse_slash_command
 from autoswe.core.slug import make_slug, slug_to_filename
+from autoswe.providers.github.labels import _get_autoswe_status
 from autoswe.tracking.comments import (
     _find_last_bot_comment_ts,
     _find_last_completion,
@@ -16,7 +17,6 @@ from autoswe.tracking.comments import (
     _is_autoswe_bot_comment,
     _normalize_body,
 )
-from autoswe.tracking.labels import _get_autoswe_status
 from tests.conftest import load_fixture
 
 # ---------------------------------------------------------------------------
@@ -380,6 +380,9 @@ def test_is_valid_branch_name_rules():
     assert not _is_valid_branch_name("a?b")
     assert not _is_valid_branch_name("a*b")
     assert not _is_valid_branch_name("a:b")
+    assert not _is_valid_branch_name("a[b")
+    assert not _is_valid_branch_name("/leading")
+    assert not _is_valid_branch_name("trailing/")
     assert not _is_valid_branch_name('a"b')
     assert not _is_valid_branch_name("a'b")
 
@@ -542,6 +545,16 @@ def test_slug_to_filename_no_special_chars():
     assert slug_to_filename("plain_slug_123") == "plain_slug_123"
 
 
+def test_slug_to_filename_sanitizes_traversal_chars():
+    """Backslashes and parent-directory traversal (..) are sanitized."""
+    result = slug_to_filename(r"gh:..\..\etc\passwd")
+    assert "\\" not in result
+    assert ".." not in result
+    assert "/" not in result
+    assert ":" not in result
+    assert result == "gh_____etc_passwd"
+
+
 # ---------------------------------------------------------------------------
 # Edge cases for _get_autoswe_status
 # ---------------------------------------------------------------------------
@@ -594,6 +607,16 @@ def test_parse_mention_in_multiline():
     text = "This is broken.\n@autoswe please fix the tests\nThanks!"
     result = parse_slash_command(text)
     assert result == ("/fix", "please fix the tests", None)
+
+
+def test_parse_mention_leading_whitespace_allowed():
+    """@mention with optional leading whitespace at line start should match."""
+    assert parse_slash_command("  @autoswe fix the tests") == ("/fix", "fix the tests", None)
+
+
+def test_parse_mention_mid_line_ignored():
+    """@mention embedded mid-line should be ignored, matching slash-command rules."""
+    assert parse_slash_command("Thanks @autoswe for checking this") is None
 
 
 def test_parse_mention_lower_priority_than_slash():

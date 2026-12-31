@@ -248,7 +248,7 @@ def _commit_msg_spy(commit_msgs):
 
 
 def _fetch_comments_patch():
-    return patch("autoswe.tracking.api._fetch_comments", return_value=[])
+    return patch("autoswe.providers.github.api._fetch_comments", return_value=[])
 
 
 def test_run_fix_uses_generated_subject_no_autoswe_prefix(tmp_path):

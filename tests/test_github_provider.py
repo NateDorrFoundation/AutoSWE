@@ -347,7 +347,10 @@ class TestGitHubVCS:
 
     def test_find_existing_pr_found(self, vcs, monkeypatch):
         """find_existing_pr returns PRResult when gh CLI finds a PR."""
+        captured = {}
+
         def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
             result = MagicMock()
             result.returncode = 0
             result.stdout = '[{"number": 15, "url": "https://github.com/natedorr/autoswe/pull/15"}]'
@@ -358,6 +361,44 @@ class TestGitHubVCS:
         assert result is not None
         assert result.number == 15
         assert "pull/15" in result.url
+        assert captured["env"] is not None
+        assert captured["env"]["GH_TOKEN"] == vcs._token
+
+    def test_find_existing_pr_empty_token_omits_gh_token_override(self, monkeypatch):
+        """When token is empty, subprocess.run inherits env (env=None)."""
+        from autoswe.providers.github.vcs import GitHubVCS
+
+        vcs_no_token = GitHubVCS({"owner": "natedorr", "repo": "autoswe", "pat": ""})
+        captured = {}
+
+        def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "[]"
+            return result
+
+        monkeypatch.setattr("autoswe.providers.github.vcs.subprocess.run", fake_subprocess_run)
+        vcs_no_token.find_existing_pr("autoswe/issue-42")
+        assert captured["env"] is None
+
+    def test_open_pull_request_passes_gh_token_env(self, vcs, monkeypatch):
+        """open_pull_request passes GH_TOKEN in env when token is non-empty."""
+        captured = {}
+
+        def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "https://github.com/natedorr/autoswe/pull/99\n"
+            return result
+
+        monkeypatch.setattr("autoswe.providers.github.vcs.subprocess.run", fake_subprocess_run)
+        monkeypatch.setattr("autoswe.providers.github.vcs.gh_get", lambda *a, **k: {"number": 99, "head": {"sha": "abc"}})
+        pr = vcs.open_pull_request("autoswe/issue-42", "main", "Title", "Body")
+        assert pr.number == 99
+        assert captured["env"] is not None
+        assert captured["env"]["GH_TOKEN"] == vcs._token
 
     def test_find_existing_pr_gh_cli_missing(self, vcs, monkeypatch):
         """find_existing_pr returns None when gh CLI is not installed."""
@@ -517,7 +558,7 @@ class TestGitHubVCS:
     # -- get_ci_status --
 
     def test_get_ci_status_success(self, vcs, fake_token, mock_gh_request, gh_route_table):
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {
             "check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}],
         }
@@ -530,7 +571,7 @@ class TestGitHubVCS:
         assert ci.failing == []
 
     def test_get_ci_status_pending(self, vcs, fake_token, mock_gh_request, gh_route_table):
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {
             "check_runs": [{"name": "build", "status": "in_progress", "conclusion": None}],
         }
@@ -544,7 +585,7 @@ class TestGitHubVCS:
     def test_get_ci_status_failure_takes_priority_over_pending(
         self, vcs, fake_token, mock_gh_request, gh_route_table,
     ):
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {
             "check_runs": [
                 {"name": "build", "status": "completed", "conclusion": "failure"},
@@ -560,7 +601,7 @@ class TestGitHubVCS:
 
     def test_get_ci_status_legacy_status_failure(self, vcs, fake_token, mock_gh_request, gh_route_table):
         """A failing legacy commit status (no check-runs) also blocks."""
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {"check_runs": []}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/status")] = {
             "statuses": [{"context": "ci/circleci", "state": "failure"}],
@@ -579,7 +620,7 @@ class TestGitHubVCS:
         ``error`` as the only CI signal the commit must reduce to ``failure``
         (fail-safe), not ``success``.
         """
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {"check_runs": []}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/status")] = {
             "statuses": [{"context": "ci/legacy", "state": "error"}],
@@ -592,7 +633,7 @@ class TestGitHubVCS:
         assert ci.neutral == 0
 
     def test_get_ci_status_no_checks_is_none(self, vcs, fake_token, mock_gh_request, gh_route_table):
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {"check_runs": []}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/status")] = {"statuses": []}
 
@@ -613,7 +654,7 @@ class TestGitHubVCS:
 
     def test_get_ci_status_success_populates_head_sha(self, vcs, fake_token, mock_gh_request, gh_route_table):
         """Success carries the commit sha and a commit URL it was verified against."""
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {
             "check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}],
         }
@@ -633,7 +674,7 @@ class TestGitHubVCS:
         It still passes (success is the only pass that verified something),
         but ``neutral`` is counted so the gate can see it did nothing.
         """
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = {
             "check_runs": [{"name": "build", "status": "completed", "conclusion": "neutral"}],
         }
@@ -654,7 +695,7 @@ class TestGitHubVCS:
         The documented classic-PAT-on-private-repo case: the Checks API
         answers 403 but the Actions API is still reachable.
         """
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = (
             lambda *a, **k: (_ for _ in ()).throw(
                 RuntimeError("GitHub API /x/check-runs -> HTTP 403: "
@@ -675,14 +716,14 @@ class TestGitHubVCS:
         assert ci.url == "https://github.com/natedorr/autoswe/actions/runs/1"
         # Both the check-runs attempt and the actions/runs fallback were made.
         paths = [c["path"] for c in mock_gh_request.calls]
-        assert any(p.endswith("/commits/deadbeef/check-runs") for p in paths)
+        assert any("/commits/deadbeef/check-runs" in p for p in paths)
         assert any(p.startswith("/repos/natedorr/autoswe/actions/runs?head_sha=deadbeef") for p in paths)
 
     def test_get_ci_status_check_runs_403_fallback_failure_is_error(
         self, vcs, fake_token, mock_gh_request, gh_route_table,
     ):
         """403 on check-runs AND the actions/runs fallback also fails → error."""
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = (
             lambda *a, **k: (_ for _ in ()).throw(
                 RuntimeError("GitHub API /x/check-runs -> HTTP 403: forbidden")
@@ -706,7 +747,7 @@ class TestGitHubVCS:
 
         An all-failure read must not collapse to a vacuous 'none' pass.
         """
-        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe/issue-42")] = {"sha": "deadbeef"}
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42")] = {"sha": "deadbeef"}
         gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = (
             lambda *a, **k: (_ for _ in ()).throw(
                 RuntimeError("GitHub API /x/check-runs -> HTTP 503: unavailable")
@@ -735,9 +776,41 @@ class TestGitHubVCS:
         assert ci.state == "success"
         # No call should have been made to resolve the branch head sha
         assert not any(
-            c["path"] == "/repos/natedorr/autoswe/commits/autoswe/issue-42"
+            c["path"] == "/repos/natedorr/autoswe/commits/autoswe%2Fissue-42"
             for c in mock_gh_request.calls
         )
+
+    def test_get_ci_status_paginates_check_runs(self, vcs, fake_token, mock_gh_request, gh_route_table):
+        """check-runs pagination fetches page 2 when page 1 has 100 items."""
+        page1 = {
+            "check_runs": [
+                {"name": f"ok-{i}", "status": "completed", "conclusion": "success"}
+                for i in range(100)
+            ],
+        }
+        page2 = {
+            "check_runs": [
+                {"name": "late-failure", "status": "completed", "conclusion": "failure"},
+            ],
+        }
+        pages = [page1, page2]
+        idx = {"i": 0}
+
+        def _check_runs(*args, **kwargs):
+            data = pages[idx["i"]]
+            idx["i"] += 1
+            return data
+
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/check-runs")] = _check_runs
+        gh_route_table[("GET", "/repos/natedorr/autoswe/commits/deadbeef/status")] = {"statuses": []}
+
+        ci = vcs.get_ci_status("autoswe/issue-42", ref_sha="deadbeef")
+        assert ci.state == "failure"
+        assert ci.failing == ["late-failure"]
+        assert ci.total == 101
+        check_paths = [c["path"] for c in mock_gh_request.calls if "/check-runs" in c["path"]]
+        assert any("per_page=100&page=1" in p for p in check_paths)
+        assert any("per_page=100&page=2" in p for p in check_paths)
 
     # -----------------------------------------------------------------------
     # get_ci_failures (issue #245 plan §2.1/§4, P4 — CI auto-fix feedback text)

@@ -21,15 +21,25 @@ if [ -f "$AUTOSWE_DIR/.venv/bin/python" ]; then
     PYTHON="$AUTOSWE_DIR/.venv/bin/python"
 fi
 
-# Run the setup wizard, preserving any user-supplied flags (e.g. --force).
-"$PYTHON" "$AUTOSWE_PY" setup "$@"
+NO_WARMUP=0
+SETUP_ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--no-warmup" ]; then
+        NO_WARMUP=1
+    else
+        SETUP_ARGS+=("$arg")
+    fi
+done
 
-# pi Phase 4 cold-start warm-up (docs/autoswe/PLAN-pi-mcp.md): populate each pi
+# Run the setup wizard, preserving any user-supplied flags (e.g. --force).
+"$PYTHON" "$AUTOSWE_PY" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"}
+
+# pi Phase 4 cold-start warm-up: populate each pi
 # profile's mcp-cache.json so the first real run uses the direct
 # mcp__autoswe_comment_* tools. Skips cleanly (exit 0) when no pi profile with
 # an agent_dir is configured, so non-pi setups are unaffected. Skipped entirely
 # with --no-warmup.
-if [[ " $* " != *" --no-warmup "* ]]; then
+if [ "$NO_WARMUP" -eq 0 ]; then
     "$PYTHON" "$AUTOSWE_PY" warmup || echo "  pi-mcp warm-up not complete (first pi run will use proxy tool shapes)"
 fi
 

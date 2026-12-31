@@ -72,7 +72,7 @@
   },
 
   "pi-opus": {
-    "_comment": "pi (pi --mode json) with Claude Opus — requires 'pi' CLI on PATH (npm i -g @earendil-works/pi-coding-agent) and ANTHROPIC_API_KEY (or api_key). pi runs on a dedicated isolated machine, so approve_project is true by default: pi otherwise ignores project-local resources in non-interactive modes; set it to false on a shared host. model is required (pi would otherwise pick a settings default).",
+    "_comment": "pi (pi --mode json) with Claude Opus — requires 'pi' CLI on PATH (npm i -g @earendil-works/pi-coding-agent) and ANTHROPIC_API_KEY (or api_key). pi runs on a dedicated isolated machine, so approve_project is true by default: pi otherwise ignores project-local resources in non-interactive modes; set it to false on a shared host. model is required (pi would otherwise pick a settings default). Optional `thinking` (e.g. \"medium\" for review profiles when supported by the model) or `thinkingBudgets` in <agent_dir>/settings.json helps curb runaway reasoning token volume on pi --mode json.",
     "backend": "pi",
     "model": "claude-opus-4-8",
     "provider": "anthropic",
@@ -81,7 +81,7 @@
   },
 
   "pi-gpt": {
-    "_comment": "Alternative: pi with an OpenAI model — the api_key is passed via the --api-key flag (or leave it unset and rely on the provider's env var, e.g. OPENAI_API_KEY, via profile `env`)",
+    "_comment": "Alternative: pi with an OpenAI model — the api_key is injected via the provider's env var (e.g. OPENAI_API_KEY), never passed on argv (or leave it unset and set the env var via profile `env`)",
     "backend": "pi",
     "model": "gpt-5.6-terra",
     "provider": "openai",

@@ -26,7 +26,6 @@ from autoswe.harness.backends.antigravity import (
     _build_argv,
     _classify_mcp_comment_call,
     _finalize,
-    _kill_tree,
     _mcp_comment_active,
     _parse_line,
     _resolve_agy_executable,
@@ -153,7 +152,7 @@ class _MockProcess:
         self.killed = True
 
 
-def _full_run(spec: RunSpec, proc: _MockProcess):
+def _full_run(spec: RunSpec, proc: _MockProcess, on_exec=None):
     """Run the real backend under a stubbed subprocess; return (result, captured)."""
     captured: dict = {}
 
@@ -161,6 +160,8 @@ def _full_run(spec: RunSpec, proc: _MockProcess):
         captured["argv"] = list(argv)
         captured["env"] = dict(kwargs.get("env") or {})
         captured["kwargs"] = kwargs
+        if on_exec is not None:
+            on_exec(captured)
         return proc
 
     with patch("asyncio.create_subprocess_exec", new=fake_exec):
@@ -396,9 +397,30 @@ def test_spawn_uses_spec_cwd_and_oversized_stream_limit():
     proc = _MockProcess(stdout=b"")
     _, captured = _full_run(_spec(cwd="/tmp/worktree"), proc)
     assert captured["kwargs"]["cwd"] == "/tmp/worktree"
-    assert captured["kwargs"]["limit"] == agy_mod._MAX_STREAM_BYTES + 1
-    # Own process group so _kill_tree can reach the whole tree (T8).
+    assert captured["kwargs"]["limit"] == agy_mod._MAX_LINE_BYTES + 1
+    assert agy_mod._MAX_STREAM_BYTES == 64 * 1024 * 1024
+    assert agy_mod._MAX_LINE_BYTES == 16 * 1024 * 1024
+    assert agy_mod._MAX_STDERR_BYTES == 16 * 1024 * 1024
+    assert agy_mod._MAX_DELTA_CHARS == 2 * 1024 * 1024
+    # Own process group so kill_tree can reach the whole tree (T8).
     assert captured["kwargs"]["start_new_session"] is (os.name != "nt")
+
+
+def test_antigravity_delta_fallback_capped_at_max_delta_chars(monkeypatch):
+    """Retained text_delta fallback stays bounded at _MAX_DELTA_CHARS."""
+    monkeypatch.setattr(agy_mod, "_MAX_DELTA_CHARS", 100)
+    acc = agy_mod._AgyAccumulator()
+    for _ in range(5):
+        agy_mod._parse_line(
+            json.dumps({
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "step_index": 0, "state": "ACTIVE", "text_delta": "z" * 40},
+            }),
+            acc=acc,
+            callback=None,
+        )
+    assert acc._text_chars == 100
+    assert len("".join(acc._text_by_index[0])) == 100
 
 
 # ---------- stream parsing (one test per committed fixture) ----------
@@ -617,6 +639,55 @@ def test_profile_sourced_api_key_still_masked():
     assert secret not in result.text
 
 
+def test_autoswe_token_masked_in_config_error_text_and_logs():
+    # AUTOSWE_TOKEN routed from autoswe_comment MCP server env must still be
+    # delivered to the CLI subprocess env, but redacted from both
+    # RunResult.text (config_error path) and logged stderr.
+    secret = "custom-nonpattern-autoswe-token-12345"
+    stderr = (
+        f"Error: authentication required (AUTOSWE_TOKEN={secret})\n".encode()
+    )
+    proc = _MockProcess(stdout=b"", stderr=stderr, returncode=1)
+    spec = _spec(mcp_servers={
+        "autoswe_comment": {
+            "command": "python",
+            "args": ["-m", "x"],
+            "env": {
+                "AUTOSWE_COMMENT_ID": "999",
+                "AUTOSWE_PROVIDER": "github",
+                "AUTOSWE_TOKEN": secret,
+            },
+        }
+    })
+    with patch.object(agy_mod, "log") as mock_log:
+        result, captured = _full_run(spec, proc)
+    assert captured["env"]["AUTOSWE_TOKEN"] == secret
+    assert result.subtype == "config_error"
+    assert secret not in result.text
+    assert "***" in result.text
+    logged = "".join(str(c.args[0]) for c in mock_log.call_args_list if c.args)
+    assert secret not in logged
+    assert "***" in logged
+
+
+def test_mask_sensitive_pattern_masked_in_config_error_text_and_logs():
+    # Patterns caught by mask_sensitive (e.g. ghp_...) must be redacted from
+    # both RunResult.text (config_error path) and logged stderr.
+    token = "ghp_1234567890abcdefghijklmnop"
+    stderr = (
+        f"Error: authentication required (remote token {token})\n".encode()
+    )
+    proc = _MockProcess(stdout=b"", stderr=stderr, returncode=1)
+    with patch.object(agy_mod, "log") as mock_log:
+        result, _ = _full_run(_spec(), proc)
+    assert result.subtype == "config_error"
+    assert token not in result.text
+    assert "***REDACTED***" in result.text
+    logged = "".join(str(c.args[0]) for c in mock_log.call_args_list if c.args)
+    assert token not in logged
+    assert "***REDACTED***" in logged
+
+
 def test_init_cwd_mismatch_warns():
     # Plan §1.3: subprocess cwd is the only workspace lever; warn loudly when
     # the CLI's init.cwd disagrees with spec.cwd.
@@ -805,7 +876,11 @@ def test_runner_cancel_kills_tree_and_propagates(monkeypatch):
     hang = asyncio.Event()  # never set: the readers would block forever
     proc = _MockProcess(hang=hang)
     killed: list = []
-    monkeypatch.setattr(agy_mod, "_kill_tree", lambda p: killed.append(p))
+
+    async def spy_kill_tree(process):
+        killed.append(process)
+
+    monkeypatch.setattr(agy_mod, "kill_tree", spy_kill_tree)
 
     async def main():
         async def fake_exec(*argv, **kwargs):
@@ -838,10 +913,10 @@ def test_timeout_kills_tree_and_removes_temp_schema(monkeypatch):
     proc = _MockProcess(hang=hang)
     killed: list = []
 
-    def spy_kill_tree(process):
+    async def spy_kill_tree(process):
         killed.append(process)
 
-    monkeypatch.setattr(agy_mod, "_kill_tree", spy_kill_tree)
+    monkeypatch.setattr(agy_mod, "kill_tree", spy_kill_tree)
     schema = {"type": "object"}
     result, captured = _full_run(
         _spec(timeout=0, output_format={"type": "json_schema", "schema": schema}), proc
@@ -850,37 +925,6 @@ def test_timeout_kills_tree_and_removes_temp_schema(monkeypatch):
     assert killed == [proc]
     schema_path = _schema_path_from(captured["argv"])
     assert schema_path and not os.path.exists(schema_path)
-
-
-def test_kill_tree_posix_uses_killpg(monkeypatch):
-    # POSIX: the whole process group gets SIGKILL (T8-confirmed no orphans).
-    calls: list = []
-    monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", lambda pid: 4242)
-    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
-    _kill_tree(_MockProcess())
-    assert calls == [(4242, agy_mod.signal.SIGKILL)]
-
-
-def test_kill_tree_windows_uses_taskkill(monkeypatch):
-    runs: list = []
-    monkeypatch.setattr(agy_mod.os, "name", "nt")
-    monkeypatch.setattr(
-        agy_mod.subprocess, "run",
-        lambda cmd, **kw: runs.append(cmd),
-    )
-    _kill_tree(_MockProcess())
-    assert runs == [["taskkill", "/T", "/F", "/PID", "4242"]]
-
-
-def test_kill_tree_falls_back_when_group_gone(monkeypatch):
-    def boom(pid):
-        raise ProcessLookupError
-    monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", boom)
-    proc = _MockProcess()
-    _kill_tree(proc)  # must not raise
-    assert proc.killed
 
 
 def test_backend_contract():
@@ -921,6 +965,7 @@ def test_missing_model_raises_value_error():
 # ---------- Phase 4 §4.3: mode → permissions table ----------
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX absolute path semantics without drive letter")
 def test_rule_prefix_absolute_trailing_slash_and_normalized():
     # P2's hard lesson encoded: absolute, forward-slash, trailing slash —
     # globs and slash-less prefixes silently do NOT match.
@@ -977,8 +1022,9 @@ def test_permissions_plan_and_read_only_share_the_read_only_profile():
     for mode in ("plan", "read_only"):
         perm = agy_mod._permissions_for_mode(mode, "/w/")
         deny = perm["deny"]
-        # Every mutating tool denied against the worktree (prefix target).
+        # Every mutating tool denied globally (*) and against the worktree.
         for tool in agy_mod._MUTATING_TOOL_RULES:
+            assert f"{tool}(*)" in deny
             assert f"{tool}(/w/)" in deny
         assert "write_file(/w/.git/)" in deny
         assert "command(*)" in deny
@@ -1005,6 +1051,8 @@ def test_permissions_read_write_is_belt_and_braces_only():
         perm = agy_mod._permissions_for_mode(mode, "/w/")
         assert perm["deny"] == ["write_file(/w/.git/)",
                                 *agy_mod._NEVER_ALLOWED_TOOL_RULES]
+        for tool in agy_mod._MUTATING_TOOL_RULES:
+            assert f"{tool}(*)" not in perm["deny"]
         assert perm["allow"] == []
 
 
@@ -1030,7 +1078,8 @@ def test_disallowed_override_mapped_to_rule_or_logged_and_ignored():
     with patch.object(agy_mod, "log") as mock_log:
         agy_mod._apply_tool_overrides(spec, deny, allow)
     assert "command(*)" in deny
-    assert "write_file(/tmp/repo/)" in deny  # P2: a bare rule matches nothing
+    expected_prefix = agy_mod._rule_prefix(spec.cwd)
+    assert f"write_file({expected_prefix})" in deny  # P2: a bare rule matches nothing
     assert "mcp(github/create_pr)" in deny
     assert "TotallyMadeUpTool" not in deny and "TotallyMadeUpTool" not in allow
     assert any("no agy rule equivalent" in str(c.args[0]) for c in mock_log.call_args_list)
@@ -1104,11 +1153,12 @@ def test_staged_settings_content_pins_worktree_prefix():
         data = json.loads(Path(args[1]).read_text(encoding="utf-8"))
     finally:
         cleanup()
+    expected_prefix = agy_mod._rule_prefix("/home/me/wt/issue-1")
     deny = data["permissions"]["deny"]
-    assert "write_file(/home/me/wt/issue-1/)" in deny
+    assert f"write_file({expected_prefix})" in deny
     assert "command(*)" in deny
-    assert "/home/me/wt/issue-1/.git/" in " ".join(deny)
-    assert "read_file(/home/me/wt/issue-1/)" in data["permissions"]["allow"]
+    assert f"{expected_prefix}.git/" in " ".join(deny)
+    assert f"read_file({expected_prefix})" in data["permissions"]["allow"]
 
 
 def test_base_settings_merge_preserves_unrelated_keys_and_order(tmp_path):
@@ -1200,7 +1250,10 @@ def test_run_reclaims_staged_dir_on_failure_and_kill():
     monkey_slack = patch.object(agy_mod, "_HARD_TIMEOUT_SLACK", 0)
     hang = asyncio.Event()
     proc2 = _MockProcess(hang=hang)
-    with monkey_slack, patch.object(agy_mod, "_kill_tree", lambda p: None):
+    async def _noop_kill(process):
+        return None
+
+    with monkey_slack, patch.object(agy_mod, "kill_tree", _noop_kill):
         result2, captured2 = _full_run(_spec(timeout=0, mode="read_write"), proc2)
     assert result2.subtype == "killed"
     path2 = _settings_path_from(captured2["argv"])
@@ -1621,22 +1674,42 @@ def agy_config_path(tmp_path, monkeypatch):
     return p
 
 
+def _capture_config(path: Path):
+    """Return an ``on_exec`` callback that snapshots *path* during spawn."""
+    def _cb(captured: dict) -> None:
+        if path.exists():
+            captured["config_raw"] = path.read_text(encoding="utf-8")
+            captured["config"] = json.loads(captured["config_raw"])
+        else:
+            captured["config_raw"] = None
+            captured["config"] = None
+    return _cb
+
+
 def test_merge_creates_file_with_stable_entry_only(agy_config_path):
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
-    _, captured = _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
+    _, captured = _full_run(
+        _mcp_spec(agy_config_path.parent.parent),
+        proc,
+        on_exec=_capture_config(agy_config_path),
+    )
 
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    written = captured["config"]
     assert set(written.keys()) == {"mcpServers"}
     entry = written["mcpServers"]["autoswe_comment"]
     assert entry["tools"]["post_plan"] == {"eager": True}
     assert entry["timeoutSeconds"] == 120
     # §5.2 hard rule: per-task values NEVER reach the file.
     assert "env" not in entry
-    assert "ghp_secret" not in agy_config_path.read_text(encoding="utf-8")
-    assert "991" not in agy_config_path.read_text(encoding="utf-8")
+    assert "ghp_secret" not in captured["config_raw"]
+    assert "991" not in captured["config_raw"]
     # ...and they DO ride the agy subprocess env (M3).
     assert captured["env"]["AUTOSWE_COMMENT_ID"] == "991"
     assert captured["env"]["AUTOSWE_TOKEN"] == "ghp_secret"
+    # Owned keys are cleaned up after the run finishes.
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" not in after["mcpServers"]
+    assert not agy_mod._mcp_leases_path(agy_config_path).exists()
 
 
 def test_merge_preserves_foreign_servers_and_top_level_keys(agy_config_path):
@@ -1651,13 +1724,22 @@ def test_merge_preserves_foreign_servers_and_top_level_keys(agy_config_path):
     agy_config_path.write_text(json.dumps(foreign, indent=2) + "\n", encoding="utf-8")
 
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
-    _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
+    _, captured = _full_run(
+        _mcp_spec(agy_config_path.parent.parent),
+        proc,
+        on_exec=_capture_config(agy_config_path),
+    )
 
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
-    assert written["someOperatorTopLevelKey"] == {"keep": "me"}
-    assert written["mcpServers"]["operator_server"] == foreign["mcpServers"]["operator_server"]
-    # Only OUR entry was replaced.
-    assert written["mcpServers"]["autoswe_comment"]["command"] != "STALE"
+    during = captured["config"]
+    assert during["someOperatorTopLevelKey"] == {"keep": "me"}
+    assert during["mcpServers"]["operator_server"] == foreign["mcpServers"]["operator_server"]
+    # Only OUR entry was replaced during the run.
+    assert during["mcpServers"]["autoswe_comment"]["command"] != "STALE"
+    # After release, foreign keys and top-level keys remain intact; owned key is removed.
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert after["someOperatorTopLevelKey"] == {"keep": "me"}
+    assert after["mcpServers"]["operator_server"] == foreign["mcpServers"]["operator_server"]
+    assert "autoswe_comment" not in after["mcpServers"]
 
 
 def test_merge_prunes_stale_owned_inline_entry(agy_config_path):
@@ -1683,13 +1765,22 @@ def test_merge_prunes_stale_owned_inline_entry(agy_config_path):
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     # _mcp_spec()'s default carries autoswe_comment only — no inline, the
     # read_only/Azure shape from the finding.
-    _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
+    _, captured = _full_run(
+        _mcp_spec(agy_config_path.parent.parent),
+        proc,
+        on_exec=_capture_config(agy_config_path),
+    )
 
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
-    assert written["mcpServers"]["autoswe_comment"]["command"] != "STALE"
-    assert "autoswe_inline_comment" not in written["mcpServers"]
+    during = captured["config"]
+    assert during["mcpServers"]["autoswe_comment"]["command"] != "STALE"
+    assert "autoswe_inline_comment" not in during["mcpServers"]
     # Foreign servers are never pruned — ownership covers autoSWE keys only.
-    assert written["mcpServers"]["operator_server"] == seeded["mcpServers"]["operator_server"]
+    assert during["mcpServers"]["operator_server"] == seeded["mcpServers"]["operator_server"]
+    # After release, both owned keys are absent and foreign server survives.
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" not in after["mcpServers"]
+    assert "autoswe_inline_comment" not in after["mcpServers"]
+    assert after["mcpServers"]["operator_server"] == seeded["mcpServers"]["operator_server"]
 
 
 def test_merge_serialises_under_sibling_lockfile(agy_config_path):
@@ -1707,7 +1798,8 @@ def test_merge_serialises_under_sibling_lockfile(agy_config_path):
     with patch.object(agy_mod, "_lock_file_exclusive", side_effect=spy):
         _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
 
-    assert taken == [str(agy_config_path.parent / (agy_config_path.name + ".lock"))]
+    lock_name = str(agy_config_path.parent / (agy_config_path.name + ".lock"))
+    assert taken == [lock_name, lock_name]  # acquire + release
     assert (agy_config_path.parent / (agy_config_path.name + ".lock")).exists()
     # ...and it's the sibling of the GLOBAL config, never a worktree path.
     assert all("/tmp/repo" not in name for name in taken)
@@ -1723,12 +1815,13 @@ def test_merge_proceeds_unlocked_when_lockfile_unusable(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_mod, "antigravity_mcp_config_path", lambda: path)
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     with patch.object(agy_mod, "log") as mock_log:
-        result, _ = _full_run(_mcp_spec(tmp_path), proc)
+        result, captured = _full_run(
+            _mcp_spec(tmp_path), proc, on_exec=_capture_config(path)
+        )
     assert result.subtype == "success"
     msgs = [str(c.args[0]) for c in mock_log.call_args_list if c.args]
     assert any("merging unlocked" in m for m in msgs)
-    written = json.loads(path.read_text(encoding="utf-8"))
-    assert written["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
+    assert captured["config"]["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
 
 
 def test_merge_proceeds_unlocked_when_lock_fails(agy_config_path):
@@ -1738,24 +1831,26 @@ def test_merge_proceeds_unlocked_when_lock_fails(agy_config_path):
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     with patch.object(agy_mod, "_lock_file_exclusive", side_effect=OSError("locked")):
         with patch.object(agy_mod, "log") as mock_log:
-            result, _ = _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
+            result, captured = _full_run(
+                _mcp_spec(agy_config_path.parent.parent),
+                proc,
+                on_exec=_capture_config(agy_config_path),
+            )
     assert result.subtype == "success"
     msgs = [str(c.args[0]) for c in mock_log.call_args_list if c.args]
     assert any("merging unlocked" in m for m in msgs)
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
-    assert written["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
+    assert captured["config"]["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
 
 
 def test_merge_is_idempotent_compare_before_write(agy_config_path):
-    proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
-    spec = _mcp_spec(agy_config_path.parent.parent)
-    _full_run(spec, proc)
+    owned = {"autoswe_comment": {"command": sys.executable, "args": ["-m", "x"]}}
+    agy_mod._merge_antigravity_mcp_config(owned)
     first = agy_config_path.read_text(encoding="utf-8")
 
-    # Age the mtime; a rewrite would refresh it.  Second run must NOT write.
+    # Age the mtime; a rewrite would refresh it.  Second call must NOT write.
     past = 1_000_000_000
     os.utime(agy_config_path, (past, past))
-    _full_run(spec, proc)
+    agy_mod._merge_antigravity_mcp_config(owned)
     assert agy_config_path.read_text(encoding="utf-8") == first
     st = os.stat(agy_config_path)
     assert st.st_mtime == past  # skipped: stable values, stable bytes
@@ -1766,11 +1861,14 @@ def test_merge_repairs_corrupt_file(agy_config_path):
     agy_config_path.write_text("{not json", encoding="utf-8")
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     with patch.object(agy_mod, "log") as mock_log:
-        _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
+        _, captured = _full_run(
+            _mcp_spec(agy_config_path.parent.parent),
+            proc,
+            on_exec=_capture_config(agy_config_path),
+        )
     msgs = [str(c.args[0]) for c in mock_log.call_args_list if c.args]
     assert any("[WARN]" in m and "not valid JSON" in m for m in msgs)
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
-    assert written["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
+    assert captured["config"]["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
 
 
 def test_merge_write_failure_logs_and_never_raises(tmp_path, monkeypatch):
@@ -1794,12 +1892,15 @@ def test_merge_recovers_from_undecodable_config(agy_config_path):
     agy_config_path.write_bytes('{"mcpServers": {}}'.encode("utf-16"))
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     with patch.object(agy_mod, "log") as mock_log:
-        result, _ = _full_run(_mcp_spec(agy_config_path.parent.parent), proc)  # must not raise
+        result, captured = _full_run(
+            _mcp_spec(agy_config_path.parent.parent),
+            proc,
+            on_exec=_capture_config(agy_config_path),
+        )  # must not raise
     assert result.subtype == "success"
     msgs = [str(c.args[0]) for c in mock_log.call_args_list if c.args]
     assert any("could not read existing" in m for m in msgs)
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))  # now valid UTF-8 JSON
-    assert written["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
+    assert captured["config"]["mcpServers"]["autoswe_comment"]["tools"]["post_plan"]["eager"] is True
 
 
 def test_merge_writes_atomically_via_os_replace(agy_config_path):
@@ -1817,10 +1918,10 @@ def test_merge_writes_atomically_via_os_replace(agy_config_path):
     with patch.object(os, "replace", side_effect=spy):
         _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
     hits = [(src, dst) for src, dst in calls if dst == str(agy_config_path)]
-    assert len(hits) == 1, "the merge's final write must go through os.replace"
-    src, _ = hits[0]
-    assert os.path.dirname(src) == str(agy_config_path.parent)  # same directory
-    assert src != str(agy_config_path)
+    assert len(hits) == 2, "acquire and release writes must both go through os.replace"
+    for src, _ in hits:
+        assert os.path.dirname(src) == str(agy_config_path.parent)  # same directory
+        assert src != str(agy_config_path)
     # No temp debris left behind in the config dir.
     leftovers = [p.name for p in agy_config_path.parent.iterdir() if p.name.endswith(".tmp")]
     assert leftovers == []
@@ -1831,6 +1932,7 @@ def test_no_mcp_servers_never_touches_config(agy_config_path, monkeypatch):
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
     _, captured = _full_run(_spec(), proc)
     assert not agy_config_path.exists()
+    assert not agy_mod._mcp_leases_path(agy_config_path).exists()
     assert "AUTOSWE_COMMENT_ID" not in captured["env"]
 
 
@@ -1844,11 +1946,11 @@ def test_inline_entry_written_without_env_but_env_routes(agy_config_path):
             "env": {"AUTOSWE_PR_NUMBER": "77", "AUTOSWE_COMMIT_SHA": "deadbeef"},
         },
     )
-    _, captured = _full_run(spec, proc)
+    _, captured = _full_run(spec, proc, on_exec=_capture_config(agy_config_path))
 
     from autoswe.harness.mcp_config import autoswe_repo_root
 
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    written = captured["config"]
     inline = written["mcpServers"]["autoswe_inline_comment"]
     assert inline["args"] == ["-m", "mcp_servers.autoswe_inline_comment_server"]
     assert "env" not in inline
@@ -1858,10 +1960,14 @@ def test_inline_entry_written_without_env_but_env_routes(agy_config_path):
     # subprocess runs in, which the entry would otherwise inherit).
     assert inline["cwd"] == str(autoswe_repo_root())
     assert inline["cwd"] != "/tmp/repo"
-    raw = agy_config_path.read_text(encoding="utf-8")
+    raw = captured["config_raw"]
     assert "deadbeef" not in raw and "AUTOSWE_PR_NUMBER" not in raw
     assert captured["env"]["AUTOSWE_PR_NUMBER"] == "77"
     assert captured["env"]["AUTOSWE_COMMIT_SHA"] == "deadbeef"
+    # Cleaned up after the run completes.
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_inline_comment" not in after["mcpServers"]
+    assert "autoswe_comment" not in after["mcpServers"]
 
 
 def test_subprocess_entry_matches_mcp_config_builder(agy_config_path):
@@ -1878,14 +1984,138 @@ def test_subprocess_entry_matches_mcp_config_builder(agy_config_path):
     )
 
     proc = _MockProcess(stdout=_fixture_text("basic_success").encode())
-    _full_run(_mcp_spec(agy_config_path.parent.parent), proc)
-    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    _, captured = _full_run(
+        _mcp_spec(agy_config_path.parent.parent),
+        proc,
+        on_exec=_capture_config(agy_config_path),
+    )
+    written = captured["config"]
     assert written["mcpServers"]["autoswe_comment"] == build_antigravity_mcp_config(
         sys.executable, str(autoswe_repo_root())
     )["mcpServers"]["autoswe_comment"]
     assert written["mcpServers"]["autoswe_comment"] == antigravity_comment_server(
         sys.executable, str(autoswe_repo_root())
     )
+
+
+def test_concurrent_mcp_leases_keep_live_keys_until_last_release(agy_config_path):
+    """Run A holds comment + inline; Run B starts with comment only and must
+    not prune inline. Releasing B leaves both keys for A; releasing A removes
+    both owned keys and deletes the lease file."""
+    leases_path = agy_mod._mcp_leases_path(agy_config_path)
+    owned_a = {
+        "autoswe_comment": {"command": sys.executable, "args": ["-m", "c"]},
+        "autoswe_inline_comment": {"command": sys.executable, "args": ["-m", "i"]},
+    }
+    owned_b = {
+        "autoswe_comment": {"command": sys.executable, "args": ["-m", "c"]},
+    }
+
+    lease_a = agy_mod._acquire_antigravity_mcp_lease(owned_a)
+    assert lease_a is not None
+    lease_b = agy_mod._acquire_antigravity_mcp_lease(owned_b)
+    assert lease_b is not None
+
+    during = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" in during["mcpServers"]
+    assert "autoswe_inline_comment" in during["mcpServers"]
+
+    agy_mod._release_antigravity_mcp_lease(lease_b)
+    after_b = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" in after_b["mcpServers"]
+    assert "autoswe_inline_comment" in after_b["mcpServers"]
+    assert leases_path.exists()
+
+    agy_mod._release_antigravity_mcp_lease(lease_a)
+    after_a = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" not in after_a["mcpServers"]
+    assert "autoswe_inline_comment" not in after_a["mcpServers"]
+    assert not leases_path.exists()
+
+
+def test_dead_pid_mcp_lease_is_pruned_on_acquire(agy_config_path, monkeypatch):
+    """A lease owned by a dead PID must be pruned when a new lease is acquired."""
+    dead_pid = 999999
+    leases_path = agy_mod._mcp_leases_path(agy_config_path)
+    agy_config_path.parent.mkdir(parents=True, exist_ok=True)
+    agy_config_path.write_text(
+        json.dumps({
+            "mcpServers": {
+                "operator_server": {"command": "npx", "args": []},
+                "autoswe_comment": {"command": "old", "args": []},
+                "autoswe_inline_comment": {"command": "stale", "args": []},
+            },
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    leases_path.write_text(
+        json.dumps({
+            "dead-lease": {
+                "pid": dead_pid,
+                "keys": ["autoswe_comment", "autoswe_inline_comment"],
+            },
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agy_mod, "_is_pid_alive", lambda pid: pid != dead_pid)
+
+    lease = agy_mod._acquire_antigravity_mcp_lease({
+        "autoswe_comment": {"command": sys.executable, "args": ["-m", "c"]},
+    })
+    assert lease is not None
+    written = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_inline_comment" not in written["mcpServers"]
+    assert "autoswe_comment" in written["mcpServers"]
+    assert "operator_server" in written["mcpServers"]
+    leases = json.loads(leases_path.read_text(encoding="utf-8"))
+    assert "dead-lease" not in leases
+    assert lease in leases
+
+    agy_mod._release_antigravity_mcp_lease(lease)
+    assert not leases_path.exists()
+
+
+def test_mcp_lease_released_on_spawn_file_not_found(agy_config_path):
+    """Spawn failure must still release the MCP lease and clean up owned keys."""
+    async def boom(*argv, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "agy")
+
+    with patch("asyncio.create_subprocess_exec", new=boom):
+        with pytest.raises(RuntimeError, match="could not be spawned"):
+            asyncio.run(AntigravityBackend().run(_mcp_spec(agy_config_path.parent.parent)))
+
+    assert not agy_mod._mcp_leases_path(agy_config_path).exists()
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert "autoswe_comment" not in after["mcpServers"]
+    assert "autoswe_inline_comment" not in after["mcpServers"]
+
+
+def test_mcp_lease_release_preserves_foreign_and_top_level_keys(agy_config_path):
+    """Releasing the last lease removes only autoSWE-owned keys."""
+    agy_config_path.parent.mkdir(parents=True, exist_ok=True)
+    agy_config_path.write_text(
+        json.dumps({
+            "mcpServers": {
+                "operator_server": {"command": "npx", "args": ["-y", "op"]},
+            },
+            "operatorFlag": True,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    lease = agy_mod._acquire_antigravity_mcp_lease({
+        "autoswe_comment": {"command": sys.executable, "args": ["-m", "c"]},
+        "autoswe_inline_comment": {"command": sys.executable, "args": ["-m", "i"]},
+    })
+    agy_mod._release_antigravity_mcp_lease(lease)
+
+    after = json.loads(agy_config_path.read_text(encoding="utf-8"))
+    assert after == {
+        "mcpServers": {
+            "operator_server": {"command": "npx", "args": ["-y", "op"]},
+        },
+        "operatorFlag": True,
+    }
+    assert not agy_mod._mcp_leases_path(agy_config_path).exists()
 
 
 # --- CLI version floor (Phase 6 §6.2) --------------------------------------
@@ -2070,3 +2300,29 @@ def test_stdout_overflow_logs_stream_stats_summary(monkeypatch):
     assert "lines=1" in overflow_lines[0]
     assert "type=tool_step" in overflow_lines[0]
     assert "tool=grep" in overflow_lines[0]
+
+
+def test_antigravity_run_unawaited_coroutine_does_not_allocate_temp_dir_or_file(monkeypatch):
+    """Closing AntigravityBackend.run() coroutine before awaiting allocates no temp dir/file."""
+    mkdtemp_calls: list[tuple] = []
+    mkstemp_calls: list[tuple] = []
+    real_mkdtemp = agy_mod.tempfile.mkdtemp
+    real_mkstemp = agy_mod.tempfile.mkstemp
+
+    def spy_mkdtemp(*args, **kwargs):
+        mkdtemp_calls.append((args, kwargs))
+        return real_mkdtemp(*args, **kwargs)
+
+    def spy_mkstemp(*args, **kwargs):
+        mkstemp_calls.append((args, kwargs))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(agy_mod.tempfile, "mkdtemp", spy_mkdtemp)
+    monkeypatch.setattr(agy_mod.tempfile, "mkstemp", spy_mkstemp)
+    spec = _spec(mode="read_write", output_format={"schema": {"type": "object"}})
+
+    coro = AntigravityBackend().run(spec)
+    coro.close()
+
+    assert mkdtemp_calls == []
+    assert mkstemp_calls == []

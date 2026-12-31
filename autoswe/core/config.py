@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,11 @@ def _expand_env(value: str) -> str:
                 elif value[j] == "}":
                     depth -= 1
                 j += 1
+            if depth > 0:
+                # Unclosed "${" — leave it literal so later "${VALID}" still expands.
+                result.append(value[i: i + 2])
+                i += 2
+                continue
             inner = value[i + 2: j - 1]
             # Recursively expand inner content first (handles ${VAR:-${INNER}})
             expanded_inner = _expand_env(inner)
@@ -85,6 +91,22 @@ def _as_bool(value: str | None, default: str = "false") -> bool:
     return str(value or default).strip().lower() in ("true", "1", "yes", "on")
 
 
+def _as_int(raw: object, default: int, key: str) -> int:
+    """Coerce a config value to int, logging a warning and falling back to *default*."""
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        # Malformed value (e.g. MAX_ATTEMPTS=thre): keep the default rather than
+        # crashing or leaving a string that would blow up later in a compare.
+        get_debug_logger().warning(
+            "config: %s=%r is not a valid integer, using default %r",
+            key, raw, default,
+        )
+        return default
+
+
 def resolve_flag(name: str, cfg: dict, repo_cfg: dict, default: bool = True) -> bool:
     """Resolve a boolean flag: a per-repo override (lowercase key) beats cfg.
 
@@ -103,7 +125,7 @@ def _load_json_config(filepath: Path) -> dict:
     """Read a JSON config file, returning ``{}`` on missing/corrupt file."""
     if filepath.exists():
         try:
-            return json.loads(filepath.read_text())
+            return json.loads(filepath.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             return {}
     return {}
@@ -127,21 +149,48 @@ REVIEW_PROMPT_FILE = AUTOSWE_DIR / "config" / "prompts" / "review.txt"
 INIT_PROMPT_FILE = AUTOSWE_DIR / "config" / "prompts" / "init.txt"
 
 
+_INT_CONFIG_DEFAULTS: dict[str, int] = {
+    "AGENT_TIMEOUT": 7200,
+    "AGENT_RETRY_ON_FAILURE": 0,
+    "MAX_ATTEMPTS": 3,
+    "MAX_TOTAL_HOURS": 2,
+    "MAX_CONCURRENT": 1,
+    "MAX_DRAIN_CYCLES": 50,
+    "TEST_GATE_TIMEOUT": 600,
+    "MAX_TURNS": 200,
+    "REVIEW_MAX_TURNS": 80,
+    "CI_POLL_INTERVAL_SEC": 120,
+    "GATE_MAX_FIX_ATTEMPTS": 2,
+    "CI_LOG_MAX_CHARS": 4000,
+    "ATTACHMENT_MAX_SIZE_BYTES": 10 * 1024 * 1024,
+    "ATTACHMENT_MAX_TOTAL_BYTES": 25 * 1024 * 1024,
+}
+
+_BOOL_CONFIG_DEFAULTS: dict[str, str] = {
+    "SILENT_REPORTING": "false",
+    "MINIMAL_POSTING": "false",
+    "AUTO_ASSIGN": "true",
+    "AUTO_CREATE_PR": "false",
+    "LINK_BRANCH_TO_ISSUE": "true",
+    "PR_REQUIRE_SYNC": "true",
+    "PR_REQUIRE_CI": "true",
+    "AUTO_PURGE_BRANCHES": "false",
+    "TEST_GATE": "true",
+    "LINK_COMMIT_TRAILER": "true",
+    "AUTO_CLOSE_ON_MERGE": "true",
+    "CI_WATCH": "true",
+    "ATTACHMENTS_ENABLED": "true",
+    "AUTO_FIX_ON_GATE_FAILURE": "true",
+}
+
+
 def load_config() -> dict:
     """Load autoswe.env with defaults."""
-    cfg = {
-        "AGENT_TIMEOUT": int(os.environ.get("AGENT_TIMEOUT", 7200)),
-        "AGENT_RETRY_ON_FAILURE": int(os.environ.get("AGENT_RETRY_ON_FAILURE", 0)),
-        "MAX_ATTEMPTS": int(os.environ.get("MAX_ATTEMPTS", 3)),
-        "MAX_TOTAL_HOURS": int(os.environ.get("MAX_TOTAL_HOURS", 2)),
-        "MAX_CONCURRENT": int(os.environ.get("MAX_CONCURRENT", 1)),
-        "MAX_DRAIN_CYCLES": int(os.environ.get("MAX_DRAIN_CYCLES", 50)),
+    cfg: dict = {
+        **{k: _as_int(os.environ.get(k), d, k) for k, d in _INT_CONFIG_DEFAULTS.items()},
+        **{k: _as_bool(os.environ.get(k), d) for k, d in _BOOL_CONFIG_DEFAULTS.items()},
         "WORKTREE_DIR": os.environ.get("WORKTREE_DIR", "worktrees"),
-        "SILENT_REPORTING": _as_bool(os.environ.get("SILENT_REPORTING")),
-        "MINIMAL_POSTING": _as_bool(os.environ.get("MINIMAL_POSTING")),
-        "AUTO_ASSIGN": _as_bool(os.environ.get("AUTO_ASSIGN"), "true"),
         "ASSIGN_USER": os.environ.get("ASSIGN_USER", ""),
-        "AUTO_CREATE_PR": _as_bool(os.environ.get("AUTO_CREATE_PR")),
         "CLAUDE_CLI_PATH": os.environ.get("CLAUDE_CLI_PATH", ""),
         "PLAN_MODEL": os.environ.get("PLAN_MODEL", ""),
         "FIX_MODEL": os.environ.get("FIX_MODEL", ""),
@@ -154,32 +203,11 @@ def load_config() -> dict:
         "ANTHROPIC_BASE_URL": os.environ.get("ANTHROPIC_BASE_URL", ""),
         "BOT_NAME": os.environ.get("BOT_NAME", "autoswe"),
         "ALLOWED_AUTHORS": os.environ.get("ALLOWED_AUTHORS", ""),
-        "LINK_BRANCH_TO_ISSUE": _as_bool(os.environ.get("LINK_BRANCH_TO_ISSUE"), "true"),
         "SYNC_STRATEGY": os.environ.get("SYNC_STRATEGY", "merge"),  # "merge" | "rebase"
-        "PR_REQUIRE_SYNC": _as_bool(os.environ.get("PR_REQUIRE_SYNC"), "true"),
-        "PR_REQUIRE_CI": _as_bool(os.environ.get("PR_REQUIRE_CI"), "true"),
         "PR_CI_ERROR_POLICY": os.environ.get("PR_CI_ERROR_POLICY", "block"),
         "AGENT_RETRY_ON_SUBTYPE": os.environ.get("AGENT_RETRY_ON_SUBTYPE", ""),
         "WORKTREE_ORPHAN_POLICY": os.environ.get("WORKTREE_ORPHAN_POLICY", "commit"),
-        "AUTO_PURGE_BRANCHES": _as_bool(os.environ.get("AUTO_PURGE_BRANCHES")),
-        "TEST_GATE": _as_bool(os.environ.get("TEST_GATE"), "true"),
-        "TEST_GATE_TIMEOUT": int(os.environ.get("TEST_GATE_TIMEOUT", 600)),
         "TEST_COMMAND": os.environ.get("TEST_COMMAND", ""),
-        "MAX_TURNS": int(os.environ.get("MAX_TURNS", 200)),
-        "REVIEW_MAX_TURNS": int(os.environ.get("REVIEW_MAX_TURNS", 80)),
-        "LINK_COMMIT_TRAILER": _as_bool(os.environ.get("LINK_COMMIT_TRAILER"), "true"),
-        "AUTO_CLOSE_ON_MERGE": _as_bool(os.environ.get("AUTO_CLOSE_ON_MERGE"), "true"),
-        "CI_WATCH": _as_bool(os.environ.get("CI_WATCH"), "true"),
-        "ATTACHMENTS_ENABLED": _as_bool(os.environ.get("ATTACHMENTS_ENABLED"), "true"),
-        "ATTACHMENT_MAX_SIZE_BYTES": int(os.environ.get("ATTACHMENT_MAX_SIZE_BYTES", 10 * 1024 * 1024)),
-        "ATTACHMENT_MAX_TOTAL_BYTES": int(os.environ.get("ATTACHMENT_MAX_TOTAL_BYTES", 25 * 1024 * 1024)),
-        "CI_POLL_INTERVAL_SEC": int(os.environ.get("CI_POLL_INTERVAL_SEC", 120)),
-        # Shared recoverable-gate policy (issue #245 §2.5): one switch/budget
-        # drives auto-fix for BOTH the local post-fix test gate (test_failed)
-        # and the remote CI watch (ci_failed) — see orch/gate_policy.py.
-        "AUTO_FIX_ON_GATE_FAILURE": _as_bool(os.environ.get("AUTO_FIX_ON_GATE_FAILURE"), "true"),
-        "GATE_MAX_FIX_ATTEMPTS": int(os.environ.get("GATE_MAX_FIX_ATTEMPTS", 2)),
-        "CI_LOG_MAX_CHARS": int(os.environ.get("CI_LOG_MAX_CHARS", 4000)),
         # Azure done-state resolution (issue #245 §1.5): "" means "discover,
         # else fall back to Closed" — see providers/azure/tracker.py. Read via
         # os.environ.get(...) directly (not the dict-literal key above) since
@@ -189,17 +217,8 @@ def load_config() -> dict:
     if CONFIG_FILE.exists():
         # Snapshot the defaults before the file-parse loop overwrites the
         # values — a coercion failure must fall back to these defaults.
-        int_defaults = {
-            int_key: cfg[int_key]
-            for int_key in (
-                "AGENT_TIMEOUT", "AGENT_RETRY_ON_FAILURE", "MAX_ATTEMPTS",
-                "MAX_TOTAL_HOURS", "MAX_CONCURRENT", "MAX_DRAIN_CYCLES",
-                "TEST_GATE_TIMEOUT", "MAX_TURNS", "REVIEW_MAX_TURNS",
-                "CI_POLL_INTERVAL_SEC", "GATE_MAX_FIX_ATTEMPTS", "CI_LOG_MAX_CHARS",
-                "ATTACHMENT_MAX_SIZE_BYTES", "ATTACHMENT_MAX_TOTAL_BYTES",
-            )
-        }
-        for line in CONFIG_FILE.read_text().splitlines():
+        int_defaults = {int_key: cfg[int_key] for int_key in _INT_CONFIG_DEFAULTS}
+        for line in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, _, v = line.partition("=")
@@ -208,35 +227,13 @@ def load_config() -> dict:
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
                     v = v[1:-1]
                 cfg[k.strip()] = v
-        for int_key in ("AGENT_TIMEOUT", "AGENT_RETRY_ON_FAILURE", "MAX_ATTEMPTS", "MAX_TOTAL_HOURS", "MAX_CONCURRENT", "MAX_DRAIN_CYCLES", "TEST_GATE_TIMEOUT", "MAX_TURNS", "REVIEW_MAX_TURNS", "CI_POLL_INTERVAL_SEC", "GATE_MAX_FIX_ATTEMPTS", "CI_LOG_MAX_CHARS", "ATTACHMENT_MAX_SIZE_BYTES", "ATTACHMENT_MAX_TOTAL_BYTES"):
+        for int_key in _INT_CONFIG_DEFAULTS:
             raw = cfg.get(int_key)
             if raw is None:
                 continue
-            try:
-                cfg[int_key] = int(raw)
-            except (ValueError, TypeError):
-                # Malformed value (e.g. MAX_ATTEMPTS=thre): keep the default
-                # rather than a string that would blow up later in a compare.
-                default = int_defaults[int_key]
-                cfg[int_key] = default
-                get_debug_logger().warning(
-                    "config: %s=%r is not a valid integer, using default %r",
-                    int_key, raw, default,
-                )
-        cfg["SILENT_REPORTING"] = _as_bool(cfg.get("SILENT_REPORTING"))
-        cfg["MINIMAL_POSTING"] = _as_bool(cfg.get("MINIMAL_POSTING"))
-        cfg["AUTO_ASSIGN"] = _as_bool(cfg.get("AUTO_ASSIGN"), "true")
-        cfg["AUTO_CREATE_PR"] = _as_bool(cfg.get("AUTO_CREATE_PR"))
-        cfg["LINK_BRANCH_TO_ISSUE"] = _as_bool(cfg.get("LINK_BRANCH_TO_ISSUE"), "true")
-        cfg["PR_REQUIRE_SYNC"] = _as_bool(cfg.get("PR_REQUIRE_SYNC"), "true")
-        cfg["PR_REQUIRE_CI"] = _as_bool(cfg.get("PR_REQUIRE_CI"), "true")
-        cfg["AUTO_PURGE_BRANCHES"] = _as_bool(cfg.get("AUTO_PURGE_BRANCHES"))
-        cfg["TEST_GATE"] = _as_bool(cfg.get("TEST_GATE"), "true")
-        cfg["LINK_COMMIT_TRAILER"] = _as_bool(cfg.get("LINK_COMMIT_TRAILER"), "true")
-        cfg["AUTO_CLOSE_ON_MERGE"] = _as_bool(cfg.get("AUTO_CLOSE_ON_MERGE"), "true")
-        cfg["CI_WATCH"] = _as_bool(cfg.get("CI_WATCH"), "true")
-        cfg["ATTACHMENTS_ENABLED"] = _as_bool(cfg.get("ATTACHMENTS_ENABLED"), "true")
-        cfg["AUTO_FIX_ON_GATE_FAILURE"] = _as_bool(cfg.get("AUTO_FIX_ON_GATE_FAILURE"), "true")
+            cfg[int_key] = _as_int(raw, int_defaults[int_key], int_key)
+        for bool_key, bool_default in _BOOL_CONFIG_DEFAULTS.items():
+            cfg[bool_key] = _as_bool(cfg.get(bool_key), bool_default)
     # Parse ALLOWED_AUTHORS as a set for O(1) lookup
     _raw = str(cfg.get("ALLOWED_AUTHORS", "")).strip()
     cfg["ALLOWED_AUTHORS"] = {a.strip() for a in _raw.split(",") if a.strip()} if _raw else set()
@@ -383,7 +380,7 @@ def load_harnesses_config() -> dict:
     to force a reload during testing.
     """
     if _harnesses_cache:
-        return dict(_harnesses_cache)
+        return copy.deepcopy(_harnesses_cache)
 
     raw = _load_json_config(HARNESSES_CONFIG_FILE)
 
@@ -450,7 +447,7 @@ def load_harnesses_config() -> dict:
         validated[key] = profile
 
     _harnesses_cache.update(validated)
-    return dict(validated)
+    return copy.deepcopy(validated)
 
 
 def resolve_harness(phase: str, repo_cfg: dict, cfg: dict, harnesses: dict | None = None) -> dict:
