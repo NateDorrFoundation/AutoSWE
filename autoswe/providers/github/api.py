@@ -1,15 +1,11 @@
 """GitHub REST API client."""
 from __future__ import annotations
 
-import json
 import time
-from urllib import error as url_error
-from urllib import request
 
 from autoswe.core.constants import GH_API_VERSION  # re-exported for convenience
 from autoswe.core.http_client import http_json_request, parse_retry_after
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
-from autoswe.core.redact import redact_outbound
 
 dbg = get_debug_logger()
 
@@ -143,25 +139,6 @@ def fetch_owned_repos(token: str) -> list:
     """Return list of 'owner/repo' strings for all repos owned by authenticated user."""
     repos = gh_get_all("/user/repos?type=owner", token)
     return [r["full_name"] for r in repos]
-
-
-def gh_post_comment(owner: str, repo: str, issue_number: int, body: str, token: str) -> None:
-    """Post a comment on a GitHub issue."""
-    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/comments"
-    payload = json.dumps({"body": redact_outbound(body)}).encode()
-    req = request.Request(url, data=payload, method="POST", headers={
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "X-GitHub-Api-Version": GH_API_VERSION,
-    })
-    try:
-        with request.urlopen(req):
-            pass
-    except url_error.HTTPError as e:
-        dbg.warning("gh_post_comment: HTTP %d posting to %s/%s#%d",
-                    e.code, owner, repo, issue_number, exc_info=True)
-        log(f"[WARN] comment post failed: HTTP {e.code}")
 
 
 def _fetch_comments(owner: str, repo: str, issue_number: int, token: str) -> list:

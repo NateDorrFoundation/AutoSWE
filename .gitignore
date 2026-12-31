@@ -18,8 +18,12 @@
 # Review-phase run artifacts (local outputs, like /logs/ and /data/)
 /artifacts/
 
-# Coverage output
+# Coverage & cache output
 .coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.ruff_cache/
 
 # Manual test helpers — output files
 tests/helpers/ado_post_summary.json

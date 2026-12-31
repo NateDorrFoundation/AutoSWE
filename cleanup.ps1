@@ -1,11 +1,11 @@
 # cleanup.ps1 - autoSWE Full Reset (Windows)
 #
-# Kills stuck poller / claude / node processes, releases the mutex (by killing
+# Kills stuck poller / claude / node / codex / agy processes, releases the mutex (by killing
 # the holder), and clears running/ PID artifacts so the next Task Scheduler
 # firing comes up clean.
 #
-# WARNING: kills ALL `claude` and `node` processes - including any interactive
-# Claude Code session in another terminal.
+# WARNING: kills ALL `claude`, `node`, `codex`, and `agy` processes - including any interactive
+# Claude Code / Codex / Antigravity session in another terminal.
 #
 # Idempotent - safe to run on a clean system (exits 0, all-zero summary).
 #
@@ -32,8 +32,8 @@ function Write-Log {
 Write-Log "============================================================"
 Write-Log "  autoSWE FULL RESET - cleaning up stuck poller state"
 Write-Log "============================================================"
-Write-Log "WARNING: this script will kill ALL 'claude' and 'node' processes,"
-Write-Log "         including any interactive Claude Code session."
+Write-Log "WARNING: this script will kill ALL 'claude', 'node', 'codex', and 'agy' processes,"
+Write-Log "         including any interactive Claude Code / Codex / Antigravity session."
 
 # -- Helpers --------------------------------------------------------------------
 function Get-ChildPids {
@@ -49,20 +49,20 @@ function Get-ChildPids {
 
 # -- Counters ----------------------------------------------------------------
 $pollerKilled = 0
-$claudeNodeKilled = 0
+$agentProcsKilled = 0
 $mutexReleased = "no"
 $pidFiles = 0
 $doneFiles = 0
 $resultFiles = 0
 
-# -- Step 1: Kill all claude and node processes (deepest leaves first) ---------
-foreach ($name in @('claude', 'node')) {
+# -- Step 1: Kill all claude, node, codex, and agy processes (deepest leaves first) ---------
+foreach ($name in @('claude', 'node', 'codex', 'agy')) {
     $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
     if ($procs) {
         foreach ($p in $procs) {
             Write-Log "KILL $name PID=$($p.Id)"
             Stop-Process -Id $p.Id -Force 2>$null
-            $claudeNodeKilled++
+            $agentProcsKilled++
         }
     }
     else {
@@ -144,7 +144,7 @@ Write-Log "------------------------------------------------------------"
 Write-Log "  SUMMARY"
 Write-Log "------------------------------------------------------------"
 Write-Log "  Poller processes killed : $pollerKilled"
-Write-Log "  claude/node procs killed : $claudeNodeKilled"
+Write-Log "  claude/node/codex/agy killed : $agentProcsKilled"
 Write-Log "  Mutex auto-released     : $mutexReleased"
 Write-Log "  PID files deleted       : $pidFiles"
 Write-Log "  DONE files deleted      : $doneFiles"

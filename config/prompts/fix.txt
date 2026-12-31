@@ -139,7 +139,3 @@ Rules for the block:
   "Fix off-by-one in pagination"), no `autoswe:` prefix, no trailing period.
 - `body:` may span several lines (everything after `body:` up to the closing tag).
 - Do not include a `Fixes #N` trailer — autoSWE appends it itself.
-
-TESTING REQUIREMENT: If your changes touch dispatch, lifecycle, sync, planner, coder,
-or ship, you MUST add or extend tests in tests/. See CLAUDE.md ## Testing for the
-layout and conventions. The fix is not complete without test coverage for the new path.

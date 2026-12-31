@@ -65,10 +65,13 @@ fi
 # If venv exists, reinstall deps in case requirements changed
 if [ -f ".venv/bin/python" ]; then
     ts "[UPDATE] Reinstalling pip dependencies..."
-    .venv/bin/pip install -q -r requirements.txt 2>/dev/null || true
-    ts "[INFO] Dependencies updated."
+    if .venv/bin/pip install -q -r requirements.txt; then
+        ts "[INFO] Dependencies updated."
+    else
+        ts "[WARN] pip install failed; check dependencies manually."
+    fi
 elif [ -f "requirements.txt" ]; then
-    ts "[INFO] No venv detected. Run: python -m venv .venv \u0026\u0026 source .venv/bin/activate \u0026\u0026 pip install -r requirements.txt"
+    ts "[INFO] No venv detected. Run: python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
 fi
 
 ts "[DONE] Updated successfully."

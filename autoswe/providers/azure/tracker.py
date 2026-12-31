@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import html
-import re
 import time
 from html.parser import HTMLParser
 
@@ -78,9 +77,6 @@ def _is_bot_comment(body: str) -> bool:
     if BOT_MARKER in body:
         return True
     return any(pattern in body for pattern in _BOT_CONTENT_PATTERNS)
-
-
-_AUTOSWE_TAG_RE = re.compile(r"</?AUTOSWE_\w+>")
 
 
 _BLOCK_TAGS = frozenset({
@@ -160,7 +156,6 @@ class AzureTracker:
         # mirrors AzureVCS. (issue #168 F-06 regression)
         self._pat = repo_cfg.get("pat") or repo_cfg.get("token", "")
         self._authenticated_user: str | None = None
-        self._resolved_repo_id: str | None = None
         # Single source of org/project/repo partition (issue #168 F-08):
         # build_repo_cfg normalises the main path; _normalize_azure_parts
         # covers inline throwaway repo_cfg dicts that skip build_repo_cfg.

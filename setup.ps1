@@ -1,4 +1,4 @@
-# setup.ps1 — autoSWE Interactive Setup Wizard (Windows)
+﻿# setup.ps1 — autoSWE Interactive Setup Wizard (Windows)
 #
 # Runs the first-run setup wizard to configure credentials and settings.
 # Creates config/repos.json and config/autoswe.env.
@@ -26,7 +26,7 @@ foreach ($a in $args) {
 # Run the setup wizard, preserving any user-supplied flags (e.g. -Force).
 & $PYTHON $AUTOSWE_PY setup @SetupArgs
 
-# pi Phase 4 cold-start warm-up (docs/autoswe/PLAN-pi-mcp.md): populate each pi
+# pi Phase 4 cold-start warm-up: populate each pi
 # profile's mcp-cache.json so the first real run uses the direct
 # mcp__autoswe_comment_* tools. Skips cleanly when no pi profile with an
 # agent_dir is configured, so non-pi setups are unaffected. Skipped with

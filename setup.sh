@@ -34,7 +34,7 @@ done
 # Run the setup wizard, preserving any user-supplied flags (e.g. --force).
 "$PYTHON" "$AUTOSWE_PY" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"}
 
-# pi Phase 4 cold-start warm-up (docs/autoswe/PLAN-pi-mcp.md): populate each pi
+# pi Phase 4 cold-start warm-up: populate each pi
 # profile's mcp-cache.json so the first real run uses the direct
 # mcp__autoswe_comment_* tools. Skips cleanly (exit 0) when no pi profile with
 # an agent_dir is configured, so non-pi setups are unaffected. Skipped entirely

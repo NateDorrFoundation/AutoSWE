@@ -1,11 +1,11 @@
 #!/bin/bash
 # cleanup.sh - autoSWE Full Reset
 #
-# Kills stuck poller / claude / node processes, releases the flock, and clears
+# Kills stuck poller / claude / node / codex / agy processes, releases the flock, and clears
 # running/ PID artifacts so the next cron firing comes up clean.
 #
-# WARNING: kills ALL `claude` and `node` processes for the user - including
-# any interactive Claude Code session in another terminal.
+# WARNING: kills ALL `claude`, `node`, `codex`, and `agy` processes for the user - including
+# any interactive Claude Code / Codex / Antigravity session in another terminal.
 #
 # Idempotent - safe to run on a clean system (exits 0, all-zero summary).
 #
@@ -37,25 +37,25 @@ get_children() {
 ts "============================================================"
 ts "  autoSWE FULL RESET - cleaning up stuck poller state"
 ts "============================================================"
-ts "WARNING: this script will kill ALL 'claude' and 'node' processes,"
-ts "         including any interactive Claude Code session."
+ts "WARNING: this script will kill ALL 'claude', 'node', 'codex', and 'agy' processes,"
+ts "         including any interactive Claude Code / Codex / Antigravity session."
 
 # -- Counters -------------------------------------------------------------------
 poller_killed=0
-claude_node_killed=0
+agent_procs_killed=0
 lock_removed="no"
 pid_files=0
 done_files=0
 result_files=0
 
-# -- Step 1: Kill all claude and node processes (deepest leaves first) ----------
-for cmd in claude node; do
+# -- Step 1: Kill all claude, node, codex, and agy processes (deepest leaves first) ----------
+for cmd in claude node codex agy; do
     pids="$(pgrep -x "$cmd" 2>/dev/null || true)"
     if [ -n "$pids" ]; then
         for p in $pids; do
             ts "KILL $cmd PID=$p"
             kill -KILL "$p" 2>/dev/null
-            claude_node_killed=$((claude_node_killed + 1))
+            agent_procs_killed=$((agent_procs_killed + 1))
         done
     else
         ts "No $cmd processes found."
@@ -170,7 +170,7 @@ ts "------------------------------------------------------------"
 ts "  SUMMARY"
 ts "------------------------------------------------------------"
 ts "  Poller processes killed : $poller_killed"
-ts "  claude/node procs killed : $claude_node_killed"
+ts "  claude/node/codex/agy killed : $agent_procs_killed"
 ts "  Lockfile removed        : $lock_removed"
 ts "  PID files deleted       : $pid_files"
 ts "  DONE files deleted      : $done_files"

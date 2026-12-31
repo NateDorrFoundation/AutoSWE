@@ -116,10 +116,12 @@ class GitFake:
 
     def sync_branch(self, wt: Path, owner: str, repo: str, issue_num: int,
                     base_branch: str = "main", provider: str = "github",
-                    cfg: dict | None = None, token: str = "") -> dict:
+                    cfg: dict | None = None, token: str = "",
+                    *, reset_to_remote: bool = True) -> dict:
         self.calls.append({"func": "sync_branch", "wt": str(wt), "owner": owner,
                            "repo": repo, "issue_num": issue_num,
-                           "base_branch": base_branch, "provider": provider})
+                           "base_branch": base_branch, "provider": provider,
+                           "reset_to_remote": reset_to_remote})
         result = (self._scripted_sync[self._sync_index]
                   if self._sync_index < len(self._scripted_sync)
                   else {"synced": True, "conflict": False,

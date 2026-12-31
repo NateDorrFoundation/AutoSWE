@@ -12,6 +12,5 @@ from autoswe.providers.github.api import (  # noqa: F401
     gh_get_all,
     gh_patch,
     gh_post,
-    gh_post_comment,
     gh_put,
 )

@@ -74,14 +74,14 @@ Low-priority observations. Mention briefly, never block on these.
 
 13. **Async/Sync Mixing** — Sync calls (subprocess, requests, open) inside async endpoints. `time.sleep()` in async functions.
 14. **Column/Field Name Safety** — ORM query column names vs actual DB schema. `.get()` calls using correct selected columns.
-15. **Type Coercion at Boundaries** — Values crossing Ruby→JSON→JS where type could change. Hash/digest inputs not normalized before serialization.
+15. **Type Coercion at Boundaries** — Values crossing backend→JSON→frontend where type could change. Hash/digest inputs not normalized before serialization.
 16. **Time Window Safety** — Date-key lookups assuming "today" covers 24h. Mismatched time windows between related features.
 17. **View/Frontend** — Inline `<style>` blocks in partials. O(n*m) lookups in views instead of hash lookups.
 18. **Distribution & CI/CD** — CI workflow changes: build tool versions, artifact paths, secrets not hardcoded. Cross-platform build matrix coverage.
 19. **Style & Readability** — Naming, formatting, refactor suggestions that don't affect behavior.
 
 **DO NOT flag (suppressions):**
-- Harmless redundancy that aids readability (e.g., `present?` redundant with `length > 20`)
+- Harmless redundancy that aids readability (e.g., checking non-empty before checking `length > 20`)
 - "Add a comment explaining why this threshold/constant was chosen" — thresholds change, comments rot
 - "This assertion could be tighter" when it already covers the behavior
 - Consistency-only changes (wrapping a value in a conditional to match another)
@@ -125,29 +125,11 @@ Confidence scale:
 - **3-4:** Low confidence. Include in appendix only.
 - **1-2:** Speculation. Only report if severity would be P0.
 
-### Fix-First Classification
-Each finding is classified as **AUTO-FIX** (agent fixes without asking) or **ASK** (needs human judgment):
-
-**AUTO-FIX (any severity):** Dead code/unused variables, N+1 queries (missing eager loading),
-stale comments contradicting code, magic numbers → named constants, missing
-LLM output validation, version/path mismatches, variables assigned but never read,
-inline styles, O(n*m) view lookups.
-
-**ASK (any severity):** Security (auth, XSS, injection), race conditions, design decisions,
-large fixes (>20 lines), enum completeness, removing functionality, anything
-changing user-visible behavior.
-
-Rule of thumb: If the fix is mechanical and a senior engineer would apply it
-without discussion, it's AUTO-FIX. If reasonable engineers could disagree, it's ASK.
-
 ### Summary Header
 ```
 Pre-Landing Review: N findings (X critical, Y medium, Z informational)
 
-**AUTO-FIXED:**
-- [file:line] Problem → fix applied
-
-**NEEDS INPUT:**
+**FINDINGS:**
 - [file:line] (SEVERITY, confidence: N/10) Problem description
   Recommended fix: suggested fix
 ```

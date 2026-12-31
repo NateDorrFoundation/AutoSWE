@@ -241,6 +241,8 @@ def _check_limit_guard(
     cfg: dict,
     attempt_count: int,
     triggering_comment_id: int | None,
+    *,
+    check_time: bool = True,
 ) -> Action | None:
     """Return a mark_failed_limit Action if attempts or total hours are exceeded."""
     if task.guard_blocked:
@@ -258,7 +260,7 @@ def _check_limit_guard(
             triggering_comment_id=triggering_comment_id,
             limit_reason="attempts",
         )
-    if task.first_dispatched_at:
+    if check_time and task.first_dispatched_at:
         max_total_hours = cfg.get("MAX_TOTAL_HOURS", 2)
         elapsed = _elapsed_hours_since(task.first_dispatched_at)
         if elapsed is not None and elapsed > max_total_hours:
@@ -1023,7 +1025,15 @@ def decide(world: World) -> Action:
                     else:
                         attempt_count = _next_attempt(task, f"cmd={slash_cmd} from planned")
 
-                    limit_action = _check_limit_guard(task, cfg, attempt_count, cmd_id)
+                    limit_action = _check_limit_guard(
+                        task,
+                        cfg,
+                        attempt_count,
+                        cmd_id,
+                        # Bug #119: /fix (and /retry) after plan approval starts a fresh
+                        # MAX_TOTAL_HOURS clock — users may review a plan for hours.
+                        check_time=slash_cmd not in ("/fix", "/retry"),
+                    )
                     if limit_action is not None:
                         return limit_action
 

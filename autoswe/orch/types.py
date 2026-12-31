@@ -31,10 +31,6 @@ class TaskField:
     transform: Callable | None = None  # queue_value → TaskState field (e.g. list → tuple)
 
 
-def _identity(v: Any) -> Any:
-    return v
-
-
 # Every TaskState field must appear exactly once in this list.
 # Order matches the TaskState dataclass definition (required fields first,
 # optional fields with defaults second).

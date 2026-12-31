@@ -75,12 +75,6 @@ class HarnessWorld:
 # ---------------------------------------------------------------------------
 # Import site lists — centralized so fakes don't need to know about callers
 
-_gh_post_comment_modules = frozenset((
-    "autoswe.orch.loop",
-    "autoswe.harness.planner",
-    "autoswe.vcs.ship",
-))
-
 _direct_worktree_imports: dict[str, list[str]] = {
     "autoswe.harness.planner": ["create_worktree"],
     "autoswe.harness.coder": ["create_worktree", "commit_and_push", "worktree_path", "get_merge_conflict_files"],
@@ -116,34 +110,6 @@ class _PatchManager:
         """Patch the API fake (_gh_request or _ado_request)."""
         mod, orig = fake.patch()
         self.add(lambda: fake.unpatch(mod, orig))
-
-    def patch_gh_post_comment(self, fake: GitHubFake | AzureFake) -> None:
-        """Route gh_post_comment through the fake."""
-        import autoswe.providers.github.api as api_mod
-
-        gh_post_orig = api_mod.gh_post_comment
-
-        def fake_post_comment(o, r, n, body, token):
-            fake.handle_request("POST",
-                f"/repos/{o}/{r}/issues/{n}/comments", token, body={"body": body})
-
-        api_mod.gh_post_comment = fake_post_comment
-        patched_mods = []
-        for mod_name in _gh_post_comment_modules:
-            if mod_name in sys.modules:
-                mod = sys.modules[mod_name]
-                if hasattr(mod, "gh_post_comment"):
-                    patched_mods.append(mod)
-                    mod.gh_post_comment = fake_post_comment
-
-        def restore():
-            api_mod.gh_post_comment = gh_post_orig
-            def _no_op(*_a, **_k):
-                pass
-            for mod in patched_mods:
-                mod.gh_post_comment = _no_op
-
-        self.add(restore)
 
     def patch_git(self, gt_fake: GitFake) -> None:
         """Patch worktree functions and direct imports."""
@@ -561,7 +527,6 @@ def patched_world(
             pm.patch_claude(cl_fake)
 
         pm.patch_git(gt_fake)
-        pm.patch_gh_post_comment(fake)
         pm.patch_api_fake(fake)
 
         # Issue #276: deterministic branch head for the no-changes arm. The

@@ -44,10 +44,10 @@ class TestIsAuthorAllowed:
         assert _is_author_allowed("nate", _cfg({"nate"}), {}) is True
         assert _is_author_allowed("other", _cfg({"nate"}), {}) is False
 
-    def test_author_login_is_case_sensitive(self):
-        """Author matching is case-sensitive."""
+    def test_author_login_is_case_insensitive(self):
+        """Author matching is case-insensitive."""
         assert _is_author_allowed("Nate", _cfg({"Nate"}), {}) is True
-        assert _is_author_allowed("nate", _cfg({"Nate"}), {}) is False
+        assert _is_author_allowed("nate", _cfg({"Nate"}), {}) is True
 
     def test_body_sourced_creator_authorized(self):
         """Body-sourced command: creator in allowlist -> allowed.

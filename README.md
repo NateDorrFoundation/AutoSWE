@@ -93,7 +93,7 @@ That's the full workflow. No terminal. No cloud agent service. No data leaving y
 
 Three pure layers separated by frozen dataclasses:
 1. **Decide** — pure state machine (what should happen next?)
-2. **Run** — coding-backend invocation (the actual work; Claude Code or Codex behind one `CodingBackend` protocol)
+2. **Run** — coding-backend invocation (the actual work; pluggable backends: Claude Code, Codex, Pi, or Antigravity behind one `CodingBackend` protocol)
 3. **Emit** — pure effect emission (status changes, comments, PRs)
 
 ## Quick Start
@@ -167,7 +167,7 @@ Commands work on both issue bodies and comments. You reply to Claude's questions
 - **Attempt limits** — auto-fail after N attempts to prevent token burning
 - **Time limits** — runs auto-fail after configurable timeout (default 2 hours)
 - **Read-only planning** — `/plan` can only read code, never write
-- **Human authorization** — only the issue owner can issue commands
+- **Human authorization** — unrestricted by default; configure `ALLOWED_AUTHORS` to restrict who can issue commands and trigger issues
 
 ## Pluggable Backends
 

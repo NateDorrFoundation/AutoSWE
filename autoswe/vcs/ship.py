@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.providers.base import PRResult
 from autoswe.providers.factory import get_tracker, get_vcs
+from autoswe.tracking.comments import BOT_MARKER
 from autoswe.vcs import worktree as worktree_mod
 from autoswe.vcs.linkage import ensure_links
 from autoswe.vcs.pr_gate import preflight_pr
@@ -13,8 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 dbg = get_debug_logger()
-
-AUTOSWE_BOT_FOOTER = "\n<!-- autoswe-bot -->"
 
 
 def _pr_number_from_url(pr_url: str) -> int | None:
@@ -253,7 +252,7 @@ def open_pr(
         log(f"[SHIP] PR already exists: {pr_ref} base={base_branch} head={branch}")
         with contextlib.suppress(Exception):
             tracker.post_comment(issue_num,
-                f"Pull request already exists: {pr_display}{AUTOSWE_BOT_FOOTER}")
+                f"Pull request already exists: {pr_display}\n{BOT_MARKER}")
         _record_pr(task, pr_url, existing.number)
         with contextlib.suppress(Exception):
             ensure_links(task, rcfg, cfg, phase="pr_open", vcs=vcs)
@@ -274,7 +273,7 @@ def open_pr(
         log(f"[SHIP] PR created: {pr_ref} base={base_branch} head={branch}")
         with contextlib.suppress(Exception):
             tracker.post_comment(issue_num,
-               "Pull request opened: " + pr_display + base_fallback_note + AUTOSWE_BOT_FOOTER)
+               f"Pull request opened: {pr_display}{base_fallback_note}\n{BOT_MARKER}")
         _record_pr(task, pr_url, pr_result.number)
         with contextlib.suppress(Exception):
             ensure_links(task, rcfg, cfg, phase="pr_open", vcs=vcs)

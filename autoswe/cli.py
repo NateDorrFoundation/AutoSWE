@@ -23,7 +23,6 @@ def main():
     p_poller.add_argument("--max-cycles", type=int, metavar="N", help="Max drain cycles (default: MAX_DRAIN_CYCLES or 50)")
 
     p_sync = sub.add_parser("sync", help="Sync GitHub issue state")
-    p_sync.add_argument("--all", action="store_true")
     p_sync.add_argument("--repo", metavar="OWNER/REPO")
 
     sub.add_parser("dispatch", help="Process pending tasks (inner loop only)")

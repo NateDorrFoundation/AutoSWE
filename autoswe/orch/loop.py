@@ -34,7 +34,7 @@ from autoswe.orch.run import PURE_ACTION_KINDS, DispatchResult, run
 from autoswe.orch.types import ApiState, TaskState, World
 from autoswe.providers.adapter import apply_effect, read_api, read_ci
 from autoswe.providers.factory import build_repo_cfg, get_tracker, get_vcs
-from autoswe.tracking.comments import _is_autoswe_bot_comment, record_bot_comment_id
+from autoswe.tracking.comments import BOT_MARKER, _is_autoswe_bot_comment, record_bot_comment_id
 from autoswe.tracking.labels import (
     COMPLETED_STATUSES,
     RUNNING_STATUSES,
@@ -51,8 +51,6 @@ from autoswe.tracking.progress import ProgressComment
 _MIRROR_STATUSES = TERMINAL_STATUSES | {"planned", "waiting"} | SHIPPING_BLOCKING_STATUSES
 
 dbg = get_debug_logger()
-
-AUTOSWE_BOT_FOOTER = "\n<!-- autoswe-bot -->"
 
 
 # ---------------------------------------------------------------------------
@@ -204,8 +202,8 @@ def _build_welcome_comment(slash_cmd: str, guidance: str, slug: str, bot_name: s
         .replace("{{SLASH_COMMAND}}", slash_cmd or "")
         .replace("{{GUIDANCE_SUFFIX}}", guidance_suffix)
     )
-    if "<!-- autoswe-bot -->" not in comment:
-        comment = comment + AUTOSWE_BOT_FOOTER
+    if BOT_MARKER not in comment:
+        comment = comment + f"\n{BOT_MARKER}"
     return comment
 
 
@@ -855,7 +853,7 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
                 issue_num,
                 f"**autoSWE recovery**: found orphaned changes from an interrupted run "
                 f"— committed and pushed them to `{branch}`."
-                f"{AUTOSWE_BOT_FOOTER}",
+                f"\n{BOT_MARKER}",
             )
             # Record the ID so the recovery comment is never mistaken for a user
             # reply (same rationale as the dispatch-error path, issue #236).

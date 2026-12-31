@@ -48,7 +48,6 @@ class ProgressComment:
         task: dict | None = None,
     ):
         self._tracker = tracker
-        self._repo_cfg = repo_cfg
         self._issue_num = issue_num
         self._comment_id: int | None = None
         self._last_update: float = 0.0

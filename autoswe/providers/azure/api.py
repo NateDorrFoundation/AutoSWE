@@ -14,9 +14,6 @@ from autoswe.core.logging_utils import get_debug_logger, log
 
 dbg = get_debug_logger()
 
-_ADO_BASE = "https://dev.azure.com"
-_VSSPS_BASE = "https://app.vssps.visualstudio.com"
-
 
 def _encode_path_segment(seg: str) -> str:
     """URL-encode a single path segment (org, project, or repo name).
