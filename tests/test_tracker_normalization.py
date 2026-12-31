@@ -642,3 +642,30 @@ class TestCrossProviderContract:
         )
         az_normalized = az_tracker.fetch_comments(1)
         assert az_normalized[0].author_login == "OWNER"
+
+
+def test_to_normalized_uses_repo_cfg_base_branch():
+    """Trackers use repo_cfg['base_branch'] instead of hardcoding 'main'."""
+    import autoswe.providers.azure.tracker as at_mod
+    import autoswe.providers.github.tracker as gt_mod
+
+    gh_tracker = gt_mod.GitHubTracker({
+        "owner": "Natedorr", "repo": "test", "token": "ghp_test", "base_branch": "develop",
+    })
+    assert gh_tracker._to_normalized({"number": 1, "title": "t"}).base_branch == "develop"
+    assert gh_tracker._to_normalized({"number": 1, "title": "t", "base_branch": "release"}).base_branch == "release"
+
+    gh_default = gt_mod.GitHubTracker({
+        "owner": "Natedorr", "repo": "test", "token": "ghp_test",
+    })
+    assert gh_default._to_normalized({"number": 1, "title": "t"}).base_branch == "main"
+
+    az_tracker = at_mod.AzureTracker({
+        "org": "test-org", "project": "test-project", "pat": "fake_pat", "base_branch": "master",
+    })
+    assert az_tracker._to_normalized({"id": 7, "fields": {"System.Title": "t"}}).base_branch == "master"
+
+    az_default = at_mod.AzureTracker({
+        "org": "test-org", "project": "test-project", "pat": "fake_pat",
+    })
+    assert az_default._to_normalized({"id": 7, "fields": {"System.Title": "t"}}).base_branch == "main"

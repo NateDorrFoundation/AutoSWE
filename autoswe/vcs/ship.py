@@ -265,6 +265,7 @@ def open_pr(
             base=base_branch,
             title=pr_title,
             body=pr_body,
+            link_issue=not bool(target_branch or task.get("sync_into")),
         )
         pr_url = pr_result.url
         pr_ref = _pr_ref(pr_url)

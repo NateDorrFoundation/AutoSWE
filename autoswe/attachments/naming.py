@@ -17,6 +17,21 @@ import re
 _FILENAME_LIKE_RE = re.compile(r"^[\w.\-][\w.\- ]{0,150}$")
 _MAX_NAME_LEN = 150
 
+# Windows reserved device names (case-insensitive, with or without extension).
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_windows_reserved_name(name: str) -> bool:
+    """Return True if *name*'s stem before the first dot is a Windows device name."""
+    stem = name.split(".", 1)[0].rstrip(" .").upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
 # Magic-byte signatures -> (extension, content-type). Checked in order; the
 # first match wins. Order matters: gzip and zip share the "PK" space, and a
 # PNG is the only format we can key on both a signature and a text check.
@@ -38,7 +53,9 @@ def is_trusted_name(name: str | None) -> bool:
 
     Rejects: empty, over-length, anything containing ``/`` or ``\\`` (a
     traversal attempt or a directory component), any occurrence of ``..``,
-    absolute paths, and control characters. Everything is attacker-influenced
+    absolute paths, NTFS Alternate Data Stream colons (``:``), Windows
+    reserved device names (``CON``, ``PRN``, ``AUX``, ``NUL``, ``COM1``-``COM9``,
+    ``LPT1``-``LPT9``), and control characters. Everything is attacker-influenced
     on both providers — GitHub ``alt`` is free markdown text, Azure
     ``attributes.name`` is an uploader-chosen value.
     """
@@ -59,9 +76,10 @@ def is_trusted_name(name: str | None) -> bool:
         return False
     if any(ord(c) < 0x20 for c in name):
         return False
-    # Strip the directory part of Windows-style absolute names ("C:\x" is
-    # caught by the backslash rule; this catches "C:foo" drive-relative).
-    return not re.match(r"^[A-Za-z]:", name)
+    # Reject colons (catches Windows drive-relative "C:foo" and NTFS ADS "a:b").
+    if ":" in name:
+        return False
+    return not _is_windows_reserved_name(name)
 
 
 def looks_like_filename(alt: str | None) -> bool:
@@ -137,6 +155,10 @@ def pick_filename(
     """
     base: str | None = None
     ext: str | None = None
+    if preferred and _is_windows_reserved_name(preferred.strip()):
+        sanitized = f"_{preferred.strip()}"
+        if is_trusted_name(sanitized):
+            preferred = sanitized
     if is_trusted_name(preferred):
         candidate = preferred.strip()
         stem, dot, maybe_ext = candidate.rpartition(".")
@@ -160,9 +182,10 @@ def pick_filename(
     final = f"{base}.{ext}" if ext else base
     if not is_trusted_name(final):
         final = f"attachment-{index}.{ext or 'bin'}"
+    used_lower = {u.lower() for u in used}
     unique = final
     n = 2
-    while unique in used:
+    while unique.lower() in used_lower:
         unique = f"{base}-{n}.{ext}" if ext else f"{base}-{n}"
         n += 1
     used.add(unique)

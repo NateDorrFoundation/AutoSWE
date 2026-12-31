@@ -550,3 +550,78 @@ def test_small_non_task_tool_result_passes_through_unchanged():
     }
     raw = json.dumps(frame)
     assert sanitize_ndjson_frame(raw) == raw
+
+
+def test_post_tool_use_bound_tool_output_second_pass_within_limit():
+    """When 64 KiB per-string truncation still exceeds FRAME_LIMIT_BYTES, bound further."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # 40 strings * 70 KiB each: after 64 KiB pass -> 2.5 MiB (> 1 MiB limit);
+    # after 32 KiB pass -> 1.25 MiB (> 1 MiB limit); after limit=0 -> empty strings.
+    response = {f"k{i}": "x" * (70 * 1024) for i in range(40)}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_1", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert isinstance(updated, dict)
+    assert set(updated.keys()) == set(response.keys())
+    serialized = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8", errors="surrogatepass")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_many_short_strings_exceeding_frame_limit():
+    """Even when no single string exceeds 64 KiB, oversized aggregate output is bounded."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # 40 strings * 30 KiB each (~1.2 MiB total), none exceeding 64 KiB.
+    response = {"items": ["y" * (30 * 1024) for _ in range(40)]}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_2", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert isinstance(updated, dict)
+    assert len(updated["items"]) == 40
+    serialized = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8", errors="surrogatepass")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_container_overhead_uses_placeholder():
+    """When container/key overhead cannot fit even with limit=0, return truncation marker."""
+    from autoswe.harness.backends.claude_code import (
+        _TASK_OUTPUT_TRUNCATION_MARKER,
+        _post_tool_use_bound_tool_output,
+    )
+    from autoswe.harness.backends.claude_frames import FRAME_LIMIT_BYTES
+
+    # Key names alone exceed FRAME_LIMIT_BYTES (1 MiB) even with empty values.
+    response = {f"key_{i:06d}_padding": "" for i in range(60_000)}
+    result = asyncio.run(
+        _post_tool_use_bound_tool_output({"tool_response": response}, "tu_3", None)
+    )
+    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+    assert updated == _TASK_OUTPUT_TRUNCATION_MARKER
+    assert len(updated.encode("utf-8")) <= FRAME_LIMIT_BYTES
+
+
+def test_post_tool_use_bound_tool_output_small_and_non_serializable_noop():
+    """Small unchanged and non-serializable tool responses still return {}."""
+    from autoswe.harness.backends.claude_code import _post_tool_use_bound_tool_output
+
+    assert (
+        asyncio.run(
+            _post_tool_use_bound_tool_output(
+                {"tool_response": {"stdout": "ok"}}, "tu_4", None
+            )
+        )
+        == {}
+    )
+    assert (
+        asyncio.run(
+            _post_tool_use_bound_tool_output(
+                {"tool_response": {"bad": object()}}, "tu_5", None
+            )
+        )
+        == {}
+    )

@@ -373,15 +373,21 @@ async def _post_tool_use_bound_tool_output(input_data, _tool_use_id, _ctx):
         bounded, changed = bound_tool_result_value(
             response, limit=_TOOL_OUTPUT_STRING_LIMIT
         )
-    except (RecursionError, TypeError):
+    except (RecursionError, TypeError, ValueError):
         return {}
-    if not changed:
+
+    # Check the complete visible value even when no single string exceeded the
+    # 64 KiB limit: many smaller strings or container overhead can still exceed
+    # the frame ceiling.
+    size = _task_output_serialized_size(bounded)
+    if size is None:
         return {}
-    try:
-        serialized = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
-        if len(serialized.encode("utf-8", errors="surrogatepass")) > FRAME_LIMIT_BYTES:
-            return {}
-    except (TypeError, ValueError, RecursionError):
+    if size > FRAME_LIMIT_BYTES:
+        try:
+            bounded = _bound_oversized_task_output(bounded)
+        except FrameSanitizationError:
+            bounded = _TASK_OUTPUT_TRUNCATION_MARKER
+    elif not changed:
         return {}
 
     return {

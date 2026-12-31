@@ -48,6 +48,11 @@ _BATCH_CHUNK_SIZE = 100
 _RELATIONS_CACHE_TTL = 24 * 60 * 60
 
 
+def _wiql_escape(value: str) -> str:
+    """Escape single quotes for interpolation into a WIQL string literal."""
+    return value.replace("'", "''")
+
+
 def _evict_stale_relations(cache: dict[int, tuple[float, list]]) -> None:
     """Drop ``_relations_cache`` entries older than ``_RELATIONS_CACHE_TTL``.
 
@@ -222,12 +227,14 @@ class AzureTracker:
 
     def list_open_issues(self) -> list[NormalizedIssue]:
         """Return all open work items via WIQL + batch expand."""
-        done_states_sql = ",".join(f"'{s}'" for s in self._resolve_done_states())
+        done_states_sql = ",".join(
+            f"'{_wiql_escape(s)}'" for s in self._resolve_done_states()
+        )
         wiql = {
             "query": (
                 "SELECT [System.Id] FROM WorkItems "
                 f"WHERE [System.State] NOT IN ({done_states_sql}) "
-                f"AND [System.TeamProject] = '{self._project}'"
+                f"AND [System.TeamProject] = '{_wiql_escape(self._project)}'"
             ),
         }
         wiql_path = _ado_api_version(
@@ -720,8 +727,9 @@ class AzureTracker:
         Idempotent: a work item already in a terminal state (per
         ``_resolve_done_states``) is left untouched. A 400 from the PATCH
         (unresolvable state, missing ``System.Reason``, or a process that
-        forbids a direct jump) is reported loudly — once, via a posted
-        comment — rather than retried with a guessed state.
+        forbids a direct jump) posts a bot-marked warning comment and
+        re-raises so callers (e.g. ``ensure_links``) do not treat the close
+        as succeeded.
         """
         path = _ado_api_version(
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/wit/workitems/"
@@ -754,9 +762,8 @@ class AzureTracker:
                         issue_number,
                         "autoSWE could not close this work item automatically "
                         f"(state `{target_state}` was rejected). Set `done_state` "
-                        "in repos.json for this repo, or close it manually.",
+                        f"in repos.json for this repo, or close it manually.\n{BOT_MARKER}",
                     )
-                return
             raise
 
     # ---- Internal helpers ----
@@ -785,7 +792,7 @@ class AzureTracker:
             owner=self._org,
             repo=self._project,
             state=state,
-            base_branch="main",
+            base_branch=self._repo_cfg.get("base_branch") or "main",
             labels=labels,
             status=self._extract_status(labels),
             last_updated=fields.get("System.ChangedDate"),

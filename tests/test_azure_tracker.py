@@ -1243,21 +1243,52 @@ def test_close_issue_not_planned_prefers_removed_category(tracker, mock_ado_requ
     assert patch_call["body"][0]["value"] == "Removed"
 
 
-def test_close_issue_400_posts_comment_instead_of_raising(tracker, mock_ado_request, ado_route_table):
-    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = _wi_route()
+def test_close_issue_400_posts_bot_marked_comment_and_raises(tracker, mock_ado_request, ado_route_table):
+    from autoswe.providers.azure.tracker import _is_bot_comment
+    from autoswe.tracking.comments import BOT_MARKER
 
-    calls = {"n": 0}
+    ado_route_table[("GET", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = _wi_route()
+    posted_comments = []
 
     def _route(method, path, pat, body):
-        calls["n"] += 1
         if method == "PATCH" and "/comments" not in path:
             raise RuntimeError("Azure API ... -> HTTP 400: VS402625 invalid state")
+        if method == "POST" and "/comments" in path:
+            posted_comments.append(body["text"])
         return {"id": 999}
 
     ado_route_table[("PATCH", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1")] = _route
     ado_route_table[("POST", "https://dev.azure.com/my-org/my-project/_apis/wit/workitems/1/comments")] = _route
 
-    tracker.close_issue(1, reason="completed")  # must not raise
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        tracker.close_issue(1, reason="completed")
+
+    assert len(posted_comments) == 1
+    assert BOT_MARKER in posted_comments[0]
+    # Even after ADO strips HTML comments, content fallback recognizes it as bot
+    assert _is_bot_comment(posted_comments[0].replace(BOT_MARKER, ""))
+
+
+def test_list_open_issues_escapes_single_quotes_in_wiql(mock_ado_request, ado_route_table):
+    from autoswe.providers.azure.tracker import AzureTracker
+
+    t = AzureTracker({
+        "org": "my-org",
+        "project": "Team's Project",
+        "repo": "my-repo",
+        "pat": "fake-pat",
+        "done_states": ["Won't Fix", "Closed"],
+    })
+    ado_route_table[("POST", "https://dev.azure.com/my-org/Team%27s%20Project/_apis/wit/wiql")] = {
+        "workItems": [],
+    }
+
+    t.list_open_issues()
+
+    query = mock_ado_request.calls[0]["body"]["query"]
+    assert "[System.TeamProject] = 'Team''s Project'" in query
+    assert "'Won''t Fix'" in query
+    assert "'Closed'" in query
 
 
 def test_default_done_states_constant():

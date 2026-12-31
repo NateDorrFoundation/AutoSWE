@@ -800,6 +800,37 @@ def test_inline_comment_server_v2_registers_tool():
         assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in sig.parameters.values())
 
 
+# ---------------------------------------------------------------------------
+# Safe numeric env var parsing at import time (Section 4.9)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw,expected", [("", 0), ("  ", 0), ("abc", 0), ("42", 42)])
+def test_comment_server_handles_empty_or_invalid_issue_number(raw, expected):
+    """autoswe_comment_server imports cleanly for empty/whitespace/non-numeric AUTOSWE_ISSUE_NUMBER."""
+    import importlib
+    import os
+
+    with patch.dict(os.environ, {"AUTOSWE_ISSUE_NUMBER": raw}):
+        import mcp_servers.autoswe_comment_server as srv
+        importlib.reload(srv)
+
+    assert expected == srv.ISSUE_NUMBER
+
+
+@pytest.mark.parametrize("raw,expected", [("", 0), ("  ", 0), ("abc", 0), ("42", 42)])
+def test_inline_comment_server_handles_empty_or_invalid_pr_number(raw, expected):
+    """autoswe_inline_comment_server imports cleanly for empty/whitespace/non-numeric AUTOSWE_PR_NUMBER."""
+    import importlib
+    import os
+
+    with patch.dict(os.environ, {"AUTOSWE_PR_NUMBER": raw}):
+        import mcp_servers.autoswe_inline_comment_server as srv
+        importlib.reload(srv)
+
+    assert expected == srv.PR_NUMBER
+
+
 def test_inline_comment_server_v1_lists_and_dispatches_tool():
     """On MCP 1.x, autoswe_inline_comment_server registers list_tools and call_tool handlers."""
     import asyncio

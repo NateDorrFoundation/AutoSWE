@@ -231,6 +231,8 @@ class AzureVCS:
         base: str,
         title: str,
         body: str,
+        *,
+        link_issue: bool = True,
     ) -> PRResult:
         """Open a pull request in Azure Repos."""
         path = _ado_api_version(
@@ -243,7 +245,7 @@ class AzureVCS:
             "title": redact_outbound(title),
             "description": redact_outbound(body),
         }
-        issue_num = _issue_number_from_branch(branch)
+        issue_num = _issue_number_from_branch(branch) if link_issue else None
         if issue_num is not None:
             # E3: link the PR to the work item at creation time so it never
             # depends on a separate follow-up call succeeding.
@@ -502,15 +504,27 @@ class AzureVCS:
     def link_pr_to_issue(self, issue_number: int, pr_number: int) -> None:
         """Attach the work item to the PR via ``workItemRefs`` (edge E3).
 
-        ``workItemRefs`` on update is replace-semantics (send the complete
-        desired list, not a delta) — safe here because autoSWE only ever
-        links the one issue the PR was opened for.
+        ``workItemRefs`` on update has replace-semantics, so read the
+        existing refs first, preserve them, and only PATCH when
+        *issue_number* is not already linked.
         """
-        path = _ado_api_version(
+        get_path = _ado_api_version(
+            f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/git/repositories/"
+            f"{self._repo_enc}/pullrequests/{pr_number}?include=workItemRefs"
+        )
+        pr = ado_get(get_path, self._pat)
+        existing_refs = pr.get("workItemRefs") or []
+        if any(str(r.get("id")) == str(issue_number) for r in existing_refs):
+            return
+        merged_refs = [
+            {"id": r["id"]} for r in existing_refs if r.get("id") is not None
+        ]
+        merged_refs.append({"id": issue_number})
+        patch_path = _ado_api_version(
             f"https://dev.azure.com/{self._org_enc}/{self._project_enc}/_apis/git/repositories/"
             f"{self._repo_enc}/pullrequests/{pr_number}"
         )
-        ado_patch_json(path, self._pat, body={"workItemRefs": [{"id": issue_number}]})
+        ado_patch_json(patch_path, self._pat, body={"workItemRefs": merged_refs})
 
     def get_linkage(
         self, issue_number: int, branch: str, pr_number: int | None,

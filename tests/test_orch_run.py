@@ -1723,6 +1723,8 @@ def _stub_catchup_git(stack: ExitStack, tmp_path: Path, *, behind=3, branches_ex
             "autoswe.orch.run.worktree_mod.worktree_path", return_value=wt)),
         "create_worktree": stack.enter_context(patch(
             "autoswe.orch.run.worktree_mod.create_worktree", return_value=wt)),
+        "reset_clean": stack.enter_context(patch(
+            "autoswe.orch.run.worktree_mod.reset_clean")),
         "sync_branch": stack.enter_context(patch(
             "autoswe.orch.run.worktree_mod.sync_branch",
             return_value=sync or {"synced": True, "conflict": False})),
@@ -1764,6 +1766,7 @@ def test_run_catchup_clean_merge_opens_pr_into_downstream(tmp_path):
     assert result.pr_url == "https://github.com/owner/repo/pull/7"
     mocks["create_worktree"].assert_called_once()
     assert mocks["create_worktree"].call_args[0][3] == "develop"  # cut from downstream
+    mocks["reset_clean"].assert_not_called()
     assert open_pr.call_args.kwargs["target_branch"] == "develop"
     resolve.assert_not_called()
 
@@ -1812,13 +1815,21 @@ def test_run_catchup_rejects_same_upstream_and_downstream(tmp_path):
 
 
 def test_run_catchup_reuses_existing_worktree(tmp_path):
+    order: list[str] = []
     with ExitStack() as stack:
         mocks = _stub_catchup_git(stack, tmp_path, wt_exists=True)
+        mocks["reset_clean"].side_effect = lambda wt, branch: order.append("reset_clean")
+        mocks["sync_branch"].side_effect = lambda *a, **kw: (
+            order.append("sync_branch") or {"synced": True, "conflict": False}
+        )
         stack.enter_context(patch("autoswe.orch.run.ship.open_pr", side_effect=_fake_open_pr))
         result = run(_catchup_action(), _catchup_world())
 
     assert result.done_content.startswith("DONE_SUMMARY")
     mocks["create_worktree"].assert_not_called()
+    mocks["reset_clean"].assert_called_once_with(tmp_path / "wt", "develop")
+    assert mocks["sync_branch"].call_args.kwargs["reset_to_remote"] is False
+    assert order == ["reset_clean", "sync_branch"]
 
 
 def test_run_catchup_conflict_resolved_with_catchup_prompt(tmp_path):

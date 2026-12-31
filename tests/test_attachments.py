@@ -79,6 +79,15 @@ class TestDiscovery:
         bad = "https://github.com/user-attachments/assets/abc123"
         assert discover_github_assets(bad, []) == []
 
+    def test_discovers_uppercase_and_mixed_case_uuid(self):
+        from autoswe.attachments.github import discover_github_assets
+
+        upper_url = f"https://github.com/user-attachments/assets/{_UUID.upper()}"
+        mixed_uuid = "B45006e0-FABD-43a6-8D81-789330c687D7"
+        mixed_url = f"https://github.com/user-attachments/assets/{mixed_uuid}"
+        ctxs = discover_github_assets(f"{upper_url} {mixed_url}", [])
+        assert [c.url for c in ctxs] == [upper_url, mixed_url]
+
     def test_embedded_image_captures_alt(self):
         from autoswe.attachments.github import discover_github_assets
 
@@ -205,6 +214,43 @@ class TestNaming:
         assert pick_filename("notes.", b"x", set(), 1) == "notes"
         # An extensionless trusted name (no dot at all) is kept verbatim.
         assert pick_filename("README", b"x", set(), 1) == "README"
+
+    def test_is_trusted_name_rejects_windows_reserved_and_ads(self):
+        from autoswe.attachments.naming import is_trusted_name
+
+        for bad in (
+            "CON", "con", "PRN", "AUX", "NUL",
+            "COM1", "COM9", "LPT1", "LPT9",
+            "CON.txt", "nul.pdf", "com1.tar.gz",
+            "report.pdf:Zone.Identifier", "notes:stream",
+        ):
+            assert not is_trusted_name(bad), f"expected {bad!r} to be rejected"
+
+    def test_pick_sanitizes_windows_reserved_names(self):
+        from autoswe.attachments.naming import pick_filename
+
+        assert pick_filename("CON.txt", b"hello", set(), 1) == "_CON.txt"
+        assert pick_filename("nul.pdf", b"%PDF-1.4", set(), 2) == "_nul.pdf"
+        assert pick_filename("AUX", b"hello", set(), 3) == "_AUX"
+        assert pick_filename("COM1.log", b"hello", set(), 4) == "_COM1.log"
+        assert pick_filename("LPT9.csv", b"hello", set(), 5) == "_LPT9.csv"
+
+    def test_pick_rejects_ads_colons(self):
+        from autoswe.attachments.naming import pick_filename
+
+        name = pick_filename("report.pdf:Zone.Identifier", b"%PDF-1.4", set(), 1)
+        assert name == "attachment-1.pdf"
+        assert ":" not in name
+
+    def test_pick_dedupes_case_insensitively(self):
+        from autoswe.attachments.naming import pick_filename
+
+        used: set[str] = set()
+        n1 = pick_filename("Report.pdf", b"%PDF-1.4", used, 1)
+        n2 = pick_filename("report.pdf", b"%PDF-1.4", used, 2)
+        n3 = pick_filename("REPORT.PDF", b"%PDF-1.4", used, 3)
+        assert n1 == "Report.pdf"
+        assert len({n1.lower(), n2.lower(), n3.lower()}) == 3
 
 
 # ============================================================================

@@ -2279,3 +2279,29 @@ def test_stdout_overflow_logs_stream_stats_summary(monkeypatch):
     assert "lines=1" in overflow_lines[0]
     assert "type=tool_step" in overflow_lines[0]
     assert "tool=grep" in overflow_lines[0]
+
+
+def test_antigravity_run_unawaited_coroutine_does_not_allocate_temp_dir_or_file(monkeypatch):
+    """Closing AntigravityBackend.run() coroutine before awaiting allocates no temp dir/file."""
+    mkdtemp_calls: list[tuple] = []
+    mkstemp_calls: list[tuple] = []
+    real_mkdtemp = agy_mod.tempfile.mkdtemp
+    real_mkstemp = agy_mod.tempfile.mkstemp
+
+    def spy_mkdtemp(*args, **kwargs):
+        mkdtemp_calls.append((args, kwargs))
+        return real_mkdtemp(*args, **kwargs)
+
+    def spy_mkstemp(*args, **kwargs):
+        mkstemp_calls.append((args, kwargs))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(agy_mod.tempfile, "mkdtemp", spy_mkdtemp)
+    monkeypatch.setattr(agy_mod.tempfile, "mkstemp", spy_mkstemp)
+    spec = _spec(mode="read_write", output_format={"schema": {"type": "object"}})
+
+    coro = AntigravityBackend().run(spec)
+    coro.close()
+
+    assert mkdtemp_calls == []
+    assert mkstemp_calls == []

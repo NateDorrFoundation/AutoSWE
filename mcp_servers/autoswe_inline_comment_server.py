@@ -52,10 +52,21 @@ except ImportError:
 
 # ---- Env ----
 
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 PROVIDER = os.environ.get("AUTOSWE_PROVIDER", "github").lower()
 OWNER = os.environ.get("AUTOSWE_OWNER", "")
 REPO = os.environ.get("AUTOSWE_REPO", "")
-PR_NUMBER = int(os.environ.get("AUTOSWE_PR_NUMBER", "0"))
+PR_NUMBER = _env_int("AUTOSWE_PR_NUMBER", 0)
 TOKEN = os.environ.get("AUTOSWE_TOKEN", "")
 COMMIT_SHA = os.environ.get("AUTOSWE_COMMIT_SHA", "")
 

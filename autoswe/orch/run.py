@@ -440,12 +440,17 @@ def _run_catchup(
                 owner, repo, issue_num, downstream, token, cfg, provider,
                 default_branch=base_branch, pull_strategy="reset", push_new=True,
             )
+        else:
+            worktree_mod.reset_clean(wt, downstream)
         if progress_callback:
             progress_callback(f"Merging `origin/{upstream}` into `{downstream}`'s catch-up branch&hellip;")
         # Catch-up is always a merge: a rebase would rewrite the downstream work
         # branch and, once squash/rebase merged, break ancestry for the next run.
         merge_cfg = {**cfg, "SYNC_STRATEGY": "merge"}
-        result = worktree_mod.sync_branch(wt, owner, repo, issue_num, upstream, provider, merge_cfg, token=token)
+        result = worktree_mod.sync_branch(
+            wt, owner, repo, issue_num, upstream, provider, merge_cfg,
+            token=token, reset_to_remote=False,
+        )
         log(f"[CATCHUP] {task['id']} synced={result.get('synced')} conflict={result.get('conflict')} behind={behind}")
 
         conflict_files: list[str] = []

@@ -268,7 +268,7 @@ class GitHubTracker:
             owner=self._owner,
             repo=self._repo,
             state=raw.get("state", "open"),
-            base_branch=raw.get("base_branch", "main"),
+            base_branch=raw.get("base_branch") or self._repo_cfg.get("base_branch") or "main",
             labels=labels,
             status=status,
             is_pull_request=raw.get("pull_request") is not None,

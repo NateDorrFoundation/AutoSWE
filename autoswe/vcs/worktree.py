@@ -645,8 +645,12 @@ def _git_operation_in_progress(wt: Path) -> str | None:
         )
         if git_path.returncode == 0:
             path_str = git_path.stdout.strip()
-            if path_str and Path(path_str).exists():
-                return "rebase"
+            if path_str:
+                p = Path(path_str)
+                if not p.is_absolute():
+                    p = wt / p
+                if p.exists():
+                    return "rebase"
 
     return None
 
@@ -726,7 +730,9 @@ def create_worktree(
 
     if wt.exists():
         log(f"[WORKTREE] Reusing {wt}")
-        _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        conflicts = _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        if conflicts:
+            log(f"[WORKTREE] Unresolved merge conflicts in {wt}: {', '.join(conflicts)}")
         return wt
 
     # Check if branch already exists remotely
@@ -738,7 +744,9 @@ def create_worktree(
     new_branch = False
     if branch_exists:
         _run(["git", "-C", str(main), "worktree", "add", str(wt), branch])
-        _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        conflicts = _apply_pull_strategy(wt, branch, pull_strategy, auth_env=auth_env)
+        if conflicts:
+            log(f"[WORKTREE] Unresolved merge conflicts in {wt}: {', '.join(conflicts)}")
     else:
         new_branch = True
         # Verify base_branch exists on origin before creating worktree.
@@ -975,7 +983,12 @@ def commit_and_push(wt: Path, owner: str, repo: str, issue_num: int, msg: str, b
     return {"committed": True, "commit_sha": commit_sha, "branch": branch}
 
 
-def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: str = "main", provider: str = "github", cfg: dict | None = None, token: str = "") -> dict:
+def sync_branch(
+    wt: Path, owner: str, repo: str, issue_num: int,
+    base_branch: str = "main", provider: str = "github",
+    cfg: dict | None = None, token: str = "",
+    *, reset_to_remote: bool = True,
+) -> dict:
     """Merge or rebase the latest base branch into the worktree branch.
 
     Strategy is controlled by ``cfg["SYNC_STRATEGY"]``:
@@ -1043,17 +1056,22 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
     # Capture HEAD before merge to detect if sync moved it
     head_before = _run(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip()
 
-    # Reset to origin/branch so local state matches remote before merging
-    # Only reset if the remote ref exists — fresh branches haven't been pushed yet
-    remote_exists = _run(
-        ["git", "-C", str(wt), "show-ref", "--verify", f"refs/remotes/origin/{branch}"],
-        check=False,
-    )
-    if remote_exists.returncode == 0:
-        _run(["git", "-C", str(wt), "reset", "--hard", f"origin/{branch}"])
-        log(f"[WORKTREE] Reset {branch} to origin/{branch}")
+    # Reset to origin/branch so local state matches remote before merging.
+    # Only reset when requested and the remote ref exists — fresh branches
+    # haven't been pushed yet, and callers like /catchup reset to a different
+    # base (origin/<downstream>) before calling sync_branch.
+    if reset_to_remote:
+        remote_exists = _run(
+            ["git", "-C", str(wt), "show-ref", "--verify", f"refs/remotes/origin/{branch}"],
+            check=False,
+        )
+        if remote_exists.returncode == 0:
+            _run(["git", "-C", str(wt), "reset", "--hard", f"origin/{branch}"])
+            log(f"[WORKTREE] Reset {branch} to origin/{branch}")
+        else:
+            log(f"[WORKTREE] origin/{branch} not found — skipping reset (new branch)")
     else:
-        log(f"[WORKTREE] origin/{branch} not found — skipping reset (new branch)")
+        log(f"[WORKTREE] Skipping reset to origin/{branch} (reset_to_remote=False)")
 
     if strategy == "rebase":
         rebase_result = _run(
@@ -1108,9 +1126,16 @@ def sync_branch(wt: Path, owner: str, repo: str, issue_num: int, base_branch: st
 
         log(f"[WORKTREE] Merged origin/{base_branch} into {branch}")
 
-        # Plain push — merge is append-only so no force needed
-        _run(["git", "-C", str(wt), "push", "origin", branch], **env_kw)
-        log(f"[WORKTREE] git push origin {branch}")
+        if reset_to_remote:
+            # Plain push — merge is append-only so no force needed
+            _run(["git", "-C", str(wt), "push", "origin", branch], **env_kw)
+            log(f"[WORKTREE] git push origin {branch}")
+        else:
+            # Caller reset HEAD away from origin/<branch> (e.g. /catchup reset
+            # to origin/<downstream>), so the merge result may diverge from the
+            # old remote branch and require --force-with-lease.
+            _run(["git", "-C", str(wt), "push", "--force-with-lease", "origin", branch], **env_kw)
+            log(f"[WORKTREE] git push --force-with-lease origin {branch}")
 
     # Count commits ahead of base branch
     ahead = _run(["git", "-C", str(wt), "log", f"origin/{base_branch}..HEAD", "--oneline"], check=False)

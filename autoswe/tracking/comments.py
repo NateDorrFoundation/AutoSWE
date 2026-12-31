@@ -119,6 +119,7 @@ _BOT_CONTENT_PATTERNS = (
     "Pull request opened: ",    # ship PR-opened comment (vcs/ship.open_pr)
     "Pull request already exists: ",  # ship PR-exists comment (vcs/ship.open_pr)
     "PR deferred — ",           # /pr preflight-deferred comment (providers/adapter.apply_effect)
+    "autoSWE could not close this work item automatically",  # close_issue HTTP 400 warning (providers/azure/tracker)
 )
 
 

@@ -347,7 +347,10 @@ class TestGitHubVCS:
 
     def test_find_existing_pr_found(self, vcs, monkeypatch):
         """find_existing_pr returns PRResult when gh CLI finds a PR."""
+        captured = {}
+
         def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
             result = MagicMock()
             result.returncode = 0
             result.stdout = '[{"number": 15, "url": "https://github.com/natedorr/autoswe/pull/15"}]'
@@ -358,6 +361,44 @@ class TestGitHubVCS:
         assert result is not None
         assert result.number == 15
         assert "pull/15" in result.url
+        assert captured["env"] is not None
+        assert captured["env"]["GH_TOKEN"] == vcs._token
+
+    def test_find_existing_pr_empty_token_omits_gh_token_override(self, monkeypatch):
+        """When token is empty, subprocess.run inherits env (env=None)."""
+        from autoswe.providers.github.vcs import GitHubVCS
+
+        vcs_no_token = GitHubVCS({"owner": "natedorr", "repo": "autoswe", "pat": ""})
+        captured = {}
+
+        def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "[]"
+            return result
+
+        monkeypatch.setattr("autoswe.providers.github.vcs.subprocess.run", fake_subprocess_run)
+        vcs_no_token.find_existing_pr("autoswe/issue-42")
+        assert captured["env"] is None
+
+    def test_open_pull_request_passes_gh_token_env(self, vcs, monkeypatch):
+        """open_pull_request passes GH_TOKEN in env when token is non-empty."""
+        captured = {}
+
+        def fake_subprocess_run(args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "https://github.com/natedorr/autoswe/pull/99\n"
+            return result
+
+        monkeypatch.setattr("autoswe.providers.github.vcs.subprocess.run", fake_subprocess_run)
+        monkeypatch.setattr("autoswe.providers.github.vcs.gh_get", lambda *a, **k: {"number": 99, "head": {"sha": "abc"}})
+        pr = vcs.open_pull_request("autoswe/issue-42", "main", "Title", "Body")
+        assert pr.number == 99
+        assert captured["env"] is not None
+        assert captured["env"]["GH_TOKEN"] == vcs._token
 
     def test_find_existing_pr_gh_cli_missing(self, vcs, monkeypatch):
         """find_existing_pr returns None when gh CLI is not installed."""

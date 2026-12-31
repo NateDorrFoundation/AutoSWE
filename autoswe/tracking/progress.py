@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 
 from autoswe.core.logging_utils import get_debug_logger, log
-from autoswe.tracking.comments import BOT_MARKER
+from autoswe.tracking.comments import BOT_MARKER, record_bot_comment_id
 
 _dbg = get_debug_logger()
 
@@ -38,7 +38,15 @@ class ProgressComment:
     a new comment so the final message is never lost.
     """
 
-    def __init__(self, tracker, repo_cfg: dict, issue_num: int, *, minimal: bool = False):
+    def __init__(
+        self,
+        tracker,
+        repo_cfg: dict,
+        issue_num: int,
+        *,
+        minimal: bool = False,
+        task: dict | None = None,
+    ):
         self._tracker = tracker
         self._repo_cfg = repo_cfg
         self._issue_num = issue_num
@@ -47,6 +55,7 @@ class ProgressComment:
         self._pending_body: str | None = None
         self._frozen = False
         self._minimal = minimal
+        self._task = task
 
     @property
     def frozen(self) -> bool:
@@ -155,6 +164,8 @@ class ProgressComment:
                 new_id = self._tracker.post_comment(self._issue_num, tagged)
                 if new_id is not None:
                     self._comment_id = new_id
+                    if self._task is not None:
+                        record_bot_comment_id(self._task, new_id)
                     log(f"[PROGRESS] Switched to fallback comment={new_id}")
                 self._last_update = time.monotonic()
                 self._pending_body = None

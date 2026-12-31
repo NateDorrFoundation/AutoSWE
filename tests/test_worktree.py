@@ -1280,6 +1280,36 @@ def test_sync_branch_does_reset_when_remote_ref_exists(tmp_path, monkeypatch):
         f"Should reset when remote ref exists, got {len(reset_to_origin_calls)} reset calls"
 
 
+def test_sync_branch_skips_reset_when_reset_to_remote_false(tmp_path, monkeypatch):
+    """sync_branch(..., reset_to_remote=False) skips resetting to origin/{branch}
+    and pushes with --force-with-lease on merge.
+    """
+    monkeypatch.setenv("AUTOSWE_DIR", str(tmp_path))
+
+    run_calls = []
+
+    def fake_run(args, cwd=None, check=True, env=None):
+        run_calls.append(list(args))
+        result = MagicMock()
+        result.returncode = 0
+        result.stdout = "abc123 refs/remotes/origin/autoswe/issue-1\n" if "show-ref" in args else ""
+        return result
+
+    wt_dir = tmp_path / "worktree"
+    wt_dir.mkdir()
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        from autoswe.vcs.worktree import sync_branch
+        result = sync_branch(wt_dir, "o", "r", 1, "main", reset_to_remote=False)
+
+    assert result["synced"] is True
+    assert not any("show-ref" in c for c in run_calls)
+    assert not any("reset" in c and "--hard" in c for c in run_calls)
+    push_calls = [c for c in run_calls if "push" in c]
+    assert len(push_calls) == 1
+    assert "--force-with-lease" in push_calls[0]
+
+
 # ---------------------------------------------------------------------------
 # Azure DevOps worktree paths
 # ---------------------------------------------------------------------------
@@ -3523,3 +3553,54 @@ def test_sync_branch_passes_auth_env_with_token(tmp_path):
     push_env = next(e for a, e in calls if "push" in a)
     assert fetch_env["GIT_CONFIG_COUNT"] == "1"
     assert push_env["GIT_CONFIG_COUNT"] == "1"
+
+
+def test_git_operation_in_progress_resolves_relative_git_path_against_wt(tmp_path, monkeypatch):
+    """Relative paths from `git rev-parse --git-path` resolve against wt, not CWD."""
+    import autoswe.vcs.worktree as wt_mod
+
+    wt = tmp_path / "wt"
+    rebase_dir = wt / ".git" / "rebase-merge"
+    rebase_dir.mkdir(parents=True)
+
+    other_cwd = tmp_path / "other"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    def fake_run(args, cwd=None, check=True, env=None):
+        res = MagicMock()
+        if "MERGE_HEAD" in args:
+            res.returncode = 1
+            res.stdout = ""
+        elif "rebase-merge" in args:
+            res.returncode = 0
+            res.stdout = ".git/rebase-merge\n"
+        else:
+            res.returncode = 1
+            res.stdout = ""
+        return res
+
+    with patch("autoswe.vcs.worktree._run", side_effect=fake_run):
+        assert wt_mod._git_operation_in_progress(wt) == "rebase"
+
+
+def test_create_worktree_logs_merge_conflicts_from_pull_strategy(tmp_path, monkeypatch):
+    """create_worktree logs conflicts returned by _apply_pull_strategy without changing return type."""
+    import autoswe.vcs.worktree as wt_mod
+
+    monkeypatch.setattr(wt_mod, "AUTOSWE_DIR", tmp_path)
+    wt = tmp_path / "worktrees" / "o_r" / "issue-7"
+    wt.mkdir(parents=True)
+    logs: list[str] = []
+
+    with (
+        patch("autoswe.vcs.worktree.ensure_clone"),
+        patch("autoswe.vcs.worktree._apply_pull_strategy", return_value=["a.py", "b.py"]),
+        patch("autoswe.vcs.worktree.log", side_effect=logs.append),
+    ):
+        result = wt_mod.create_worktree(
+            "o", "r", 7, "main", "tok", _cfg(), pull_strategy="merge",
+        )
+
+    assert result == wt
+    assert any("a.py, b.py" in msg and "conflict" in msg.lower() for msg in logs)

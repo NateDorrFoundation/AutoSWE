@@ -1046,10 +1046,13 @@ def test_open_pr_catchup_title_and_body_have_no_closing_keyword(mock_gh_post_com
     assert "Fixes #" not in call["title"]
     assert "Fixes #" not in call["body"]
     assert "merge commit, not squash" in call["body"]
+    assert call["link_issue"] is False
 
 
 def test_open_pr_default_path_keeps_fixes_title(mock_gh_post_comment):
     """The default path still closes its issue: the title carries Fixes #N."""
     _, vcs, _ = _open_with_target(make_task(), target_branch=None)
 
-    assert vcs.open_pull_request.call_args[1]["title"] == "Fixes #1: Test issue"
+    call = vcs.open_pull_request.call_args[1]
+    assert call["title"] == "Fixes #1: Test issue"
+    assert call["link_issue"] is True

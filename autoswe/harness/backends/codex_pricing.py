@@ -51,24 +51,24 @@ _PRICES: dict[str, dict[str, float]] = {
         "output": 4.50,
     },
     "gpt-5-codex": {
-        "input": 1_250.0,
-        "cached_input": 125.0,
-        "output": 12_500.0,
+        "input": 1.25,
+        "cached_input": 0.125,
+        "output": 10.00,
     },
     "gpt-5": {
-        "input": 120.0,
-        "cached_input": 12.0,
-        "output": 600.0,
+        "input": 1.25,
+        "cached_input": 0.125,
+        "output": 10.00,
     },
     "gpt-5-mini": {
-        "input": 25.0,
-        "cached_input": 2.5,
-        "output": 125.0,
+        "input": 0.25,
+        "cached_input": 0.025,
+        "output": 2.00,
     },
     "gpt-5-nano": {
-        "input": 10.0,
-        "cached_input": 1.0,
-        "output": 50.0,
+        "input": 0.05,
+        "cached_input": 0.005,
+        "output": 0.40,
     },
     "gpt-4o": {
         "input": 2.50,
@@ -95,14 +95,20 @@ _PRICES: dict[str, dict[str, float]] = {
         "output": 10.0,
     },
     "o3": {
-        "input": 100.0,
-        "cached_input": 10.0,
-        "output": 400.0,
+        "input": 2.00,
+        "cached_input": 0.50,
+        "output": 8.00,
     },
+    # No standalone OpenAI API rate exists for bare "o4"; aliased to o4-mini.
     "o4": {
-        "input": 120.0,
-        "cached_input": 12.0,
-        "output": 600.0,
+        "input": 1.10,
+        "cached_input": 0.275,
+        "output": 4.40,
+    },
+    "o4-mini": {
+        "input": 1.10,
+        "cached_input": 0.275,
+        "output": 4.40,
     },
 }
 

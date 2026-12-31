@@ -76,10 +76,21 @@ def _tag(body: str) -> str:
 
 # ---- Env ----
 
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 PROVIDER = os.environ.get("AUTOSWE_PROVIDER", "github").lower()
 OWNER = os.environ.get("AUTOSWE_OWNER", "")
 REPO = os.environ.get("AUTOSWE_REPO", "")
-ISSUE_NUMBER = int(os.environ.get("AUTOSWE_ISSUE_NUMBER", "0"))
+ISSUE_NUMBER = _env_int("AUTOSWE_ISSUE_NUMBER", 0)
 TOKEN = os.environ.get("AUTOSWE_TOKEN", "")
 COMMENT_ID = os.environ.get("AUTOSWE_COMMENT_ID", "")
 SUPPRESS_POSTING = os.environ.get("AUTOSWE_SUPPRESS_POSTING", "0") == "1"

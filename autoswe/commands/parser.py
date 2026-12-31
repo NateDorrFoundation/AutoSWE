@@ -15,7 +15,7 @@ _BRANCH_RE = re.compile(r"--branch\s+(\S+)")
 # top of git's rules: a `--branch` token containing one is almost certainly a
 # shell/sentence artifact, and the pre-#184 character-class capture rejected
 # them too.
-_BRANCH_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f ~^\?:*\"'\\]")
+_BRANCH_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f ~^\?:*\[\"'\\]")
 
 
 def _is_valid_branch_name(name: str) -> bool:
@@ -24,11 +24,10 @@ def _is_valid_branch_name(name: str) -> bool:
     Approximates `git check-ref-format --branch` plus quotes (see the
     character class above): rejects empty names, names with control
     characters or space, `~`, `^`, `:`, `?`, `*`, `[`, backslash, quotes,
-    `..`, `//`, `@{`, a leading `-` or `.`, a trailing `.`, and names ending
-    in `.lock`. (git additionally rejects leading `/` and `@{` sequences;
-    those are rare enough in user-typed `--branch` values to skip.)
+    `..`, `//`, `@{`, a leading `-`, `.`, or `/`, a trailing `.` or `/`,
+    and names ending in `.lock`.
     """
-    if not name or name.startswith(("-", ".")) or name.endswith("."):
+    if not name or name.startswith(("-", ".", "/")) or name.endswith((".", "/")):
         return False
     if ".." in name or "//" in name or "@{" in name:
         return False
@@ -89,7 +88,7 @@ def _parse_mention(text: str, bot_name: str) -> tuple[str, str, str] | None:
     Returns ("/fix", guidance, None) if the mention matches the configured bot name,
     or None if no matching mention is found.
     """
-    pattern = re.compile(r"@" + re.escape(bot_name) + r"\s+(.+)", re.IGNORECASE)
+    pattern = re.compile(r"^\s*@" + re.escape(bot_name) + r"\s+(.+)", re.IGNORECASE)
     for line in text.split("\n"):
         m = pattern.search(line)
         if m:

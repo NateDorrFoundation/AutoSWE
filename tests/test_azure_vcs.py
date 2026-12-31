@@ -755,13 +755,44 @@ def test_open_pull_request_no_work_item_refs_for_non_issue_branch(vcs, mock_ado_
 
 def test_link_pr_to_issue_patches_work_item_refs(vcs, mock_ado_request, ado_route_table):
     """link_pr_to_issue (self-heal path) PATCHes workItemRefs onto the PR."""
-    ado_route_table[("PATCH", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43")] = {}
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {"workItemRefs": []}
+    ado_route_table[("PATCH", url)] = {}
 
     vcs.link_pr_to_issue(101, 43)
 
-    call = mock_ado_request.calls[0]
-    assert call["method"] == "PATCH"
-    assert call["body"] == {"workItemRefs": [{"id": 101}]}
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["body"] == {"workItemRefs": [{"id": 101}]}
+
+
+def test_link_pr_to_issue_preserves_existing_refs(vcs, mock_ado_request, ado_route_table):
+    """link_pr_to_issue merges with existing workItemRefs instead of replacing them."""
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {
+        "workItemRefs": [{"id": "77", "url": "https://dev.azure.com/my-org/_apis/wit/workItems/77"}],
+    }
+    ado_route_table[("PATCH", url)] = {}
+
+    vcs.link_pr_to_issue(101, 43)
+
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["body"] == {"workItemRefs": [{"id": "77"}, {"id": 101}]}
+
+
+def test_link_pr_to_issue_skips_patch_when_already_linked(vcs, mock_ado_request, ado_route_table):
+    """link_pr_to_issue is a no-op when the issue is already in workItemRefs."""
+    url = "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests/43"
+    ado_route_table[("GET", url)] = {
+        "workItemRefs": [{"id": "101"}],
+    }
+    ado_route_table[("PATCH", url)] = {}
+
+    vcs.link_pr_to_issue(101, 43)
+
+    patch_calls = [c for c in mock_ado_request.calls if c["method"] == "PATCH"]
+    assert patch_calls == []
 
 
 def test_commit_trailer_is_hash_issue_number(vcs):
@@ -828,3 +859,36 @@ def test_get_linkage_read_failure_records_pr_link_missing(vcs, mock_ado_request,
 
 def test_azure_declares_no_branch_link_capability(vcs):
     assert Capability.BRANCH_LINK not in vcs.capabilities()
+
+
+def test_open_pull_request_link_issue_false_omits_work_item_refs(vcs, mock_ado_request, ado_route_table):
+    """Catch-up PRs pass link_issue=False so control work items are not linked."""
+    fixture = load_ado_fixture("pullrequest_created.json")
+    ado_route_table[("POST", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests")] = fixture
+
+    vcs.open_pull_request(
+        branch="autoswe/issue-101",
+        base="develop",
+        title="Catch up `develop` with `main`",
+        body="catch-up body",
+        link_issue=False,
+    )
+
+    call = mock_ado_request.calls[0]
+    assert "workItemRefs" not in call["body"]
+
+
+def test_open_pull_request_default_links_work_item(vcs, mock_ado_request, ado_route_table):
+    """Normal PRs include workItemRefs for the issue number extracted from branch."""
+    fixture = load_ado_fixture("pullrequest_created.json")
+    ado_route_table[("POST", "https://dev.azure.com/my-org/my-project/_apis/git/repositories/my-repo/pullrequests")] = fixture
+
+    vcs.open_pull_request(
+        branch="autoswe/issue-101",
+        base="main",
+        title="Fix #101",
+        body="fix body",
+    )
+
+    call = mock_ado_request.calls[0]
+    assert call["body"]["workItemRefs"] == [{"id": 101}]

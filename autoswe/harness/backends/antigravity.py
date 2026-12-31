@@ -1776,25 +1776,23 @@ class AntigravityBackend:
         """
         harness_cfg = (spec.state or {}).get("_harness_cfg") or {}
 
-        # Phase 4: stage the per-run --settings permissions block (the ONE
-        # seam, _stage_run_config).  The staged dir is reclaimed in the
-        # _wrapped finally below alongside the schema temp file — covering
-        # success, failure, kill and cancel — and nothing is ever written to
-        # the host-global settings file.  Everything that can still fail
-        # AFTER cleanup is bound (schema staging included) lives inside
-        # _wrapped, so its finally owns every resource: a failure between
-        # here and the spawn must not strand the staged dir (review MEDIUM).
-        settings_args, env_patch, cleanup = _stage_run_config(spec, harness_cfg)
-
         async def _wrapped() -> RunResult:
-            # Structured output: write the schema to a private temp file
-            # (mkstemp — unique, user-controlled path, mode 600) so the
-            # file's lifetime spans the whole run and is always reclaimed in
-            # the finally below, including the kill path (the codex
-            # --output-last-message pattern).  Never inline: too long for the
-            # Windows command line and quoting hazards.
+            # Phase 4: stage the per-run --settings permissions block (the ONE
+            # seam, _stage_run_config) inside _wrapped so closing/cancelling
+            # the coroutine before it starts never leaks a staged temp dir.
+            # The staged dir is reclaimed in the finally below alongside the
+            # schema temp file — covering success, failure, kill and cancel —
+            # and nothing is ever written to the host-global settings file.
+            cleanup = None
             schema_path: str | None = None
             try:
+                settings_args, env_patch, cleanup = _stage_run_config(spec, harness_cfg)
+                # Structured output: write the schema to a private temp file
+                # (mkstemp — unique, user-controlled path, mode 600) so the
+                # file's lifetime spans the whole run and is always reclaimed in
+                # the finally below, including the kill path (the codex
+                # --output-last-message pattern).  Never inline: too long for the
+                # Windows command line and quoting hazards.
                 if spec.output_format is not None:
                     schema_fd, schema_path = tempfile.mkstemp(
                         prefix="autoswe-agy-schema-", suffix=".json"
@@ -1818,7 +1816,8 @@ class AntigravityBackend:
                     spec, harness_cfg, schema_path, settings_args, env_patch
                 )
             finally:
-                cleanup()
+                if cleanup is not None:
+                    cleanup()
                 if schema_path:
                     try:
                         os.unlink(schema_path)

@@ -32,7 +32,7 @@ dbg = get_debug_logger()
 
 # Discovery (design doc §1.2): the raw markdown body always carries the plain
 # URL for both embedded-image and linked references. 36-char hex/dash UUID.
-GITHUB_ASSET_URL_REGEX = r"https?://github\.com/user-attachments/assets/[0-9a-f-]{36}"
+GITHUB_ASSET_URL_REGEX = r"https?://github\.com/user-attachments/assets/[0-9a-fA-F-]{36}"
 ASSET_URL_RE = re.compile(GITHUB_ASSET_URL_REGEX)
 
 # Mechanism B: signed private-image URL rendered into body_html. Slashes are

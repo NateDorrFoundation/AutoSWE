@@ -29,6 +29,11 @@ def _expand_env(value: str) -> str:
                 elif value[j] == "}":
                     depth -= 1
                 j += 1
+            if depth > 0:
+                # Unclosed "${" — leave it literal so later "${VALID}" still expands.
+                result.append(value[i: i + 2])
+                i += 2
+                continue
             inner = value[i + 2: j - 1]
             # Recursively expand inner content first (handles ${VAR:-${INNER}})
             expanded_inner = _expand_env(inner)
@@ -86,6 +91,22 @@ def _as_bool(value: str | None, default: str = "false") -> bool:
     return str(value or default).strip().lower() in ("true", "1", "yes", "on")
 
 
+def _as_int(raw: object, default: int, key: str) -> int:
+    """Coerce a config value to int, logging a warning and falling back to *default*."""
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        # Malformed value (e.g. MAX_ATTEMPTS=thre): keep the default rather than
+        # crashing or leaving a string that would blow up later in a compare.
+        get_debug_logger().warning(
+            "config: %s=%r is not a valid integer, using default %r",
+            key, raw, default,
+        )
+        return default
+
+
 def resolve_flag(name: str, cfg: dict, repo_cfg: dict, default: bool = True) -> bool:
     """Resolve a boolean flag: a per-repo override (lowercase key) beats cfg.
 
@@ -104,7 +125,7 @@ def _load_json_config(filepath: Path) -> dict:
     """Read a JSON config file, returning ``{}`` on missing/corrupt file."""
     if filepath.exists():
         try:
-            return json.loads(filepath.read_text())
+            return json.loads(filepath.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             return {}
     return {}
@@ -166,7 +187,7 @@ _BOOL_CONFIG_DEFAULTS: dict[str, str] = {
 def load_config() -> dict:
     """Load autoswe.env with defaults."""
     cfg: dict = {
-        **{k: int(os.environ.get(k, d)) for k, d in _INT_CONFIG_DEFAULTS.items()},
+        **{k: _as_int(os.environ.get(k), d, k) for k, d in _INT_CONFIG_DEFAULTS.items()},
         **{k: _as_bool(os.environ.get(k), d) for k, d in _BOOL_CONFIG_DEFAULTS.items()},
         "WORKTREE_DIR": os.environ.get("WORKTREE_DIR", "worktrees"),
         "ASSIGN_USER": os.environ.get("ASSIGN_USER", ""),
@@ -197,7 +218,7 @@ def load_config() -> dict:
         # Snapshot the defaults before the file-parse loop overwrites the
         # values — a coercion failure must fall back to these defaults.
         int_defaults = {int_key: cfg[int_key] for int_key in _INT_CONFIG_DEFAULTS}
-        for line in CONFIG_FILE.read_text().splitlines():
+        for line in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, _, v = line.partition("=")
@@ -210,17 +231,7 @@ def load_config() -> dict:
             raw = cfg.get(int_key)
             if raw is None:
                 continue
-            try:
-                cfg[int_key] = int(raw)
-            except (ValueError, TypeError):
-                # Malformed value (e.g. MAX_ATTEMPTS=thre): keep the default
-                # rather than a string that would blow up later in a compare.
-                default = int_defaults[int_key]
-                cfg[int_key] = default
-                get_debug_logger().warning(
-                    "config: %s=%r is not a valid integer, using default %r",
-                    int_key, raw, default,
-                )
+            cfg[int_key] = _as_int(raw, int_defaults[int_key], int_key)
         for bool_key, bool_default in _BOOL_CONFIG_DEFAULTS.items():
             cfg[bool_key] = _as_bool(cfg.get(bool_key), bool_default)
     # Parse ALLOWED_AUTHORS as a set for O(1) lookup

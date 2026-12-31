@@ -259,6 +259,9 @@ def _parse_jsonl_line(
         # Non-JSON line (stderr leak, progress) — skip
         return
 
+    if not isinstance(event, dict):
+        return
+
     etype = _norm_event_type(event.get("type", ""))
 
     if etype == "thread.started":
@@ -542,26 +545,27 @@ class CodexBackend:
         fires with live updates while the Codex CLI is running.  The runner
         wraps this in ``asyncio.wait_for`` for timeouts.
         """
-        # Allocate a per-run scratch file for the assistant's final message
-        # (written by codex via ``--output-last-message``).  mkstemp gives a
-        # unique, user-controlled path (no injection) and the file is removed
-        # in the finally so nothing leaks under load.  Close the fd immediately:
-        # codex — not us — writes to the file.
-        last_message_fd, last_message_path = tempfile.mkstemp(
-            prefix="autoswe-codex-lastmsg-", suffix=".txt"
-        )
-        os.close(last_message_fd)
-
         async def _wrapped() -> RunResult:
+            # Allocate a per-run scratch file for the assistant's final message
+            # (written by codex via ``--output-last-message``).  Allocated
+            # inside ``_wrapped`` so closing/cancelling the coroutine before
+            # it runs never leaks a temp file.  Close the fd immediately:
+            # codex — not us — writes to the file.
+            last_message_path: str | None = None
             try:
+                last_message_fd, last_message_path = tempfile.mkstemp(
+                    prefix="autoswe-codex-lastmsg-", suffix=".txt"
+                )
+                os.close(last_message_fd)
                 return await self._run_async(spec, last_message_path)
             finally:
-                try:
-                    os.unlink(last_message_path)
-                except OSError:
-                    # Best-effort cleanup: a stray temp file is harmless and the
-                    # OS reclaims it; never let cleanup break the run result.
-                    pass
+                if last_message_path is not None:
+                    try:
+                        os.unlink(last_message_path)
+                    except OSError:
+                        # Best-effort cleanup: a stray temp file is harmless and the
+                        # OS reclaims it; never let cleanup break the run result.
+                        pass
 
         return _wrapped()
 

@@ -448,6 +448,16 @@ def test_parse_jsonl_line_non_json_ignored():
     assert not acc.text_chunks
 
 
+@pytest.mark.parametrize("line", ["123", "[]", '"hi"', "null", "true"])
+def test_parse_jsonl_line_non_dict_json_ignored(line):
+    """Valid JSON lines that are not objects are skipped without crashing."""
+    acc = _CodexAccumulator()
+    _parse_jsonl_line(line, acc=acc, callback=None)
+    assert not acc.text_chunks
+    assert not acc.session_id
+    assert not acc.turn_failed
+
+
 def test_parse_jsonl_line_turn_failed_sets_flag():
     """turn.failed sets turn_failed flag for downstream subtype logic."""
     acc = _CodexAccumulator()
@@ -2590,3 +2600,22 @@ def test_codex_cancelled_error_kills_and_reaps_process_tree():
     asyncio.run(_run())
     kill_tree_mock.assert_awaited_once_with(proc)
     wait_mock.assert_awaited()
+
+
+def test_codex_run_unawaited_coroutine_does_not_allocate_temp_file(monkeypatch):
+    """Closing CodexBackend.run() coroutine before awaiting allocates no temp file."""
+    calls: list[tuple] = []
+    real_mkstemp = _codex_mod.tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(_codex_mod.tempfile, "mkstemp", spy_mkstemp)
+    backend = CodexBackend()
+    spec = RunSpec(model="gpt-5.6-terra", prompt="Fix", cwd="/tmp", mode="read_write")
+
+    coro = backend.run(spec)
+    coro.close()
+
+    assert calls == []

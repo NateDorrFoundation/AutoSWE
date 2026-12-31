@@ -358,6 +358,8 @@ def _run_fix_session(
                 return rescue
         return HandlerResult(
             f"FAILED: agent ended with subtype={run_result.subtype}",
+            cost_usd=run_result.cost_usd,
+            duration_seconds=run_result.duration_seconds,
             session_id=run_result.session_id,
         )
 

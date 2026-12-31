@@ -1715,3 +1715,58 @@ def test_build_repo_cfg_repo_override_beats_global_done_state(isolated_autoswe_d
     repos_cfg = {"o/p/r": {"provider": "azure", "done_state": "Resolved"}}
     rcfg = build_repo_cfg("o", "p/r", {"done_state": "Done"}, repos_cfg=repos_cfg)
     assert rcfg["done_state"] == "Resolved"
+
+
+# ---------------------------------------------------------------------------
+# Section 4.4: _expand_env unclosed braces, malformed int env vars, UTF-8
+# ---------------------------------------------------------------------------
+
+
+def test_expand_env_unclosed_brace_preserved_verbatim(monkeypatch):
+    from autoswe.core.config import _expand_env
+
+    monkeypatch.setenv("VALID", "ok")
+    assert _expand_env("${FOO") == "${FOO"
+    assert _expand_env("prefix ${FOO") == "prefix ${FOO"
+    assert _expand_env("${unclosed ${VALID}") == "${unclosed ok"
+
+
+def test_load_config_bad_int_env_var_falls_back_to_default_with_warning(
+    isolated_autoswe_dir, monkeypatch, caplog,
+):
+    monkeypatch.setenv("MAX_ATTEMPTS", "abc")
+
+    from autoswe.core.config import load_config
+    from tests.conftest import caplog_autoswe
+
+    with caplog_autoswe(caplog):
+        cfg = load_config()
+
+    assert cfg["MAX_ATTEMPTS"] == 3
+    assert isinstance(cfg["MAX_ATTEMPTS"], int)
+    assert any(
+        "MAX_ATTEMPTS" in r.getMessage() and "not a valid integer" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_utf8_config_files_and_welcome_comment(isolated_autoswe_dir, monkeypatch):
+    from autoswe.core.config import _load_json_config, load_config
+    from autoswe.orch import loop as loop_mod
+
+    utf8_text = "AutoSWE — café 🚀"
+
+    autoswe_env = isolated_autoswe_dir / "config" / "autoswe.env"
+    autoswe_env.write_text(f"BOT_NAME={utf8_text}\n", encoding="utf-8")
+    assert load_config()["BOT_NAME"] == utf8_text
+
+    json_file = isolated_autoswe_dir / "config" / "utf8.json"
+    json_file.write_text(json.dumps({"note": utf8_text}, ensure_ascii=False), encoding="utf-8")
+    assert _load_json_config(json_file)["note"] == utf8_text
+
+    welcome_file = isolated_autoswe_dir / "config" / "welcome_comment.txt"
+    welcome_file.write_text(f"{utf8_text} ({{{{SLUG}}}})\n", encoding="utf-8")
+    monkeypatch.setattr(loop_mod, "WELCOME_FILE", welcome_file)
+    comment = loop_mod._build_welcome_comment("/fix", "", "o/r#1")
+    assert utf8_text in comment
+    assert "(o/r#1)" in comment

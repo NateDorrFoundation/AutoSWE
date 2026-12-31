@@ -206,7 +206,7 @@ def test_run_fix_ok_false_is_failed_even_if_subtype_says_success(tmp_path):
     from autoswe.harness.coder import run_fix
 
     def fake_run(prompt, **kwargs):
-        return RunResult("looks fine", "s1", "success", ok=False)
+        return RunResult("looks fine", "s1", "success", cost_usd=1.25, duration_seconds=42.5, ok=False)
 
     finalize_calls = []
 
@@ -227,6 +227,9 @@ def test_run_fix_ok_false_is_failed_even_if_subtype_says_success(tmp_path):
 
     content = res.done_content if hasattr(res, "done_content") else str(res)
     assert content.startswith("FAILED"), f"ok=False must be FAILED, got: {content}"
+    assert res.cost_usd == 1.25
+    assert res.duration_seconds == 42.5
+    assert res.session_id == "s1"
     assert not finalize_calls, "ok=False must not reach _finalize_fix"
 
 

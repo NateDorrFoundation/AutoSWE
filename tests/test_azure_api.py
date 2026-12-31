@@ -290,3 +290,60 @@ def test_ado_get_paged_continuation_token_is_passed(mocker):
     # Subsequent calls carry continuation token
     assert "continuationToken=tok1" in paths[1]
     assert "continuationToken=tok2" in paths[2]
+
+
+# ------ http_client contract via _ado_request ------
+
+
+@pytest.mark.parametrize("payload,expected_bytes", [({}, b"{}"), ([], b"[]")])
+def test_ado_request_preserves_empty_json_bodies(payload, expected_bytes):
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["data"] = req.data
+        return _ado_ok({"ok": True})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        _ado_request("POST", "https://dev.azure.com/test", "pat", body=payload, max_retries=1)
+
+    assert captured["data"] == expected_bytes
+
+
+def test_ado_request_replaces_invalid_utf8_in_error_body():
+    hdr = MagicMock()
+    hdr.get = lambda k, d=None: None
+    err = urllib.error.HTTPError(
+        url="https://dev.azure.com/test",
+        code=400,
+        msg="error",
+        hdrs=hdr,
+        fp=BytesIO(b"\xff\xfe invalid utf8"),
+    )
+    with patch("urllib.request.urlopen", side_effect=err):
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            _ado_request("GET", "https://dev.azure.com/test", "pat", max_retries=1)
+
+
+def test_ado_request_429_http_date_retry_after(mocker):
+    import time as time_mod
+    from email.utils import formatdate
+
+    future_date = formatdate(time_mod.time() + 15, usegmt=True)
+    err = _ado_error(429, headers={"Retry-After": future_date})
+    ok = _ado_ok({"ok": True})
+    calls = {"n": 0}
+
+    def side_effect(*a, **k):
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise err
+        return ok
+
+    mocker.patch("urllib.request.urlopen", side_effect=side_effect)
+    sleep_mock = mocker.patch("time.sleep")
+
+    result = _ado_request("GET", "https://dev.azure.com/test", "pat", max_retries=3)
+    assert result == {"ok": True}
+    assert calls["n"] == 2
+    sleep_mock.assert_called_once()
+    assert 1.0 <= sleep_mock.call_args[0][0] <= 30.0

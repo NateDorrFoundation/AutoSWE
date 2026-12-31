@@ -172,7 +172,7 @@ def _build_welcome_comment(slash_cmd: str, guidance: str, slug: str, bot_name: s
     """Build welcome comment for a newly discovered issue."""
     guidance_suffix = f" with {guidance}" if guidance else ""
     if WELCOME_FILE.exists():
-        template = WELCOME_FILE.read_text()
+        template = WELCOME_FILE.read_text(encoding="utf-8")
     else:
         template = (
             "autoSWE picked up this issue (`{{SLUG}}`).\n\n"
@@ -445,7 +445,7 @@ def _dispatch_task(
         # --- Progress comment ---
         is_pure = action.kind in PURE_ACTION_KINDS
         minimal = bool(cfg.get("MINIMAL_POSTING"))
-        progress = ProgressComment(tracker, repo_cfg, issue_num, minimal=minimal)
+        progress = ProgressComment(tracker, repo_cfg, issue_num, minimal=minimal, task=task_entry)
 
         if not is_pure:
             # On a /retry after a crashed run, re-use the sticky comment from the

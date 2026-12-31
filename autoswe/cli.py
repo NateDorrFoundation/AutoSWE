@@ -170,17 +170,23 @@ def _cmd_queue_list(args, cfg):
         return
     repos_cfg = load_repos_config(cfg)
     rows = sorted(queue.values(), key=lambda t: t.get("created_at", ""))
-    if getattr(args, "status", None):
+    status_filter = getattr(args, "status", None)
+    cached_statuses: dict[str, str] = {}
+    if status_filter:
         filtered = []
         for t in rows:
             try:
-                repo_cfg = build_repo_cfg(t["owner"], t["repo"], cfg, repos_cfg)
-                if "provider" in t:
-                    repo_cfg["provider"] = t["provider"]
+                repo_cfg = build_repo_cfg(
+                    t["owner"], t["repo"], cfg, repos_cfg,
+                    provider=t.get("provider", "github"),
+                )
+                if not repo_cfg.get("pat"):
+                    continue
                 tracker = get_tracker(repo_cfg)
                 issue = tracker.fetch_issue(t["issue_number"])
-                status = tracker.get_status(issue) or "none"
-                if status == args.status:
+                status = tracker.get_status(issue)
+                if (status or "none") == status_filter:
+                    cached_statuses[t["id"]] = status or "-"
                     filtered.append(t)
             except (RuntimeError, KeyError):  # API failures / missing fields are non-fatal for --status filter.
 
@@ -190,18 +196,22 @@ def _cmd_queue_list(args, cfg):
     print(fmt.format("SLUG", "LABEL STATUS", "PR", "CREATED_AT"))
     print("-" * 75)
     for t in rows:
-        label_status = "-"
-        try:
-            repo_cfg = build_repo_cfg(t["owner"], t["repo"], cfg, repos_cfg)
-            if "provider" in t:
-                repo_cfg["provider"] = t["provider"]
-            if repo_cfg.get("pat"):
-                tracker = get_tracker(repo_cfg)
-                issue = tracker.fetch_issue(t["issue_number"])
-                label_status = tracker.get_status(issue) or "-"
-        except (RuntimeError, KeyError):  # Best-effort status lookup per row; fall back to "-".
+        if t["id"] in cached_statuses:
+            label_status = cached_statuses[t["id"]]
+        else:
+            label_status = "-"
+            try:
+                repo_cfg = build_repo_cfg(
+                    t["owner"], t["repo"], cfg, repos_cfg,
+                    provider=t.get("provider", "github"),
+                )
+                if repo_cfg.get("pat"):
+                    tracker = get_tracker(repo_cfg)
+                    issue = tracker.fetch_issue(t["issue_number"])
+                    label_status = tracker.get_status(issue) or "-"
+            except (RuntimeError, KeyError):  # Best-effort status lookup per row; fall back to "-".
 
-            pass
+                pass
         pr = str(t.get("pr_number") or "")
         created = (t.get("created_at", "") or "")[:16]
         print(fmt.format(t["id"][:35], label_status, pr, created))
@@ -225,8 +235,7 @@ def _cmd_queue_status(args, cfg):
     label_status = "-"
     try:
         repos_cfg = load_repos_config(cfg)
-        repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg)
-        repo_cfg["provider"] = provider
+        repo_cfg = build_repo_cfg(owner, repo, cfg, repos_cfg, provider=provider)
         if repo_cfg.get("pat"):
             tracker = get_tracker(repo_cfg)
             issue = tracker.fetch_issue(args.issue)

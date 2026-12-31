@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from urllib.parse import quote
@@ -57,10 +58,11 @@ class GitHubVCS:
     def find_existing_pr(self, branch: str) -> PRResult | None:
         """Check if a PR for the branch already exists."""
         try:
+            env = {**os.environ, "GH_TOKEN": self._token} if self._token else None
             result = subprocess.run(
                 ["gh", "pr", "list", "--repo", f"{self._owner}/{self._repo}",
                  "--head", branch, "--json", "number,url", "--limit", "1"],
-                capture_output=True, text=True, timeout=30, **GIT_TEXT_ARGS,
+                capture_output=True, text=True, timeout=30, env=env, **GIT_TEXT_ARGS,
             )
             if result.returncode != 0:
                 pass  # fall through to API
@@ -96,6 +98,8 @@ class GitHubVCS:
         base: str,
         title: str,
         body: str,
+        *,
+        link_issue: bool = True,
     ) -> PRResult:
         """Open a GitHub pull request via gh CLI or API fallback.
 
@@ -108,6 +112,7 @@ class GitHubVCS:
 
         # gh CLI
         try:
+            env = {**os.environ, "GH_TOKEN": self._token} if self._token else None
             result = subprocess.run(
                 [
                     "gh", "pr", "create",
@@ -117,7 +122,7 @@ class GitHubVCS:
                     "--title", safe_title,
                     "--body", safe_body,
                 ],
-                capture_output=True, text=True, timeout=60, **GIT_TEXT_ARGS,
+                capture_output=True, text=True, timeout=60, env=env, **GIT_TEXT_ARGS,
             )
             if result.returncode == 0:
                 url = result.stdout.strip()

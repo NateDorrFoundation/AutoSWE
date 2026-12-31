@@ -303,8 +303,15 @@ class VCSProvider(Protocol):
         base: str,
         title: str,
         body: str,
+        *,
+        link_issue: bool = True,
     ) -> PRResult:
-        """Open a pull request. Returns PR info or raises on failure."""
+        """Open a pull request. Returns PR info or raises on failure.
+
+        When *link_issue* is ``False`` (e.g. ``/catchup`` PRs targeting a
+        downstream branch rather than closing a control issue), providers
+        that attach issue/work-item links at PR-creation time omit them.
+        """
 
     def link_branch_to_issue(
         self,
