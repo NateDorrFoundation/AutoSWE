@@ -645,26 +645,41 @@ def test_planned_replan_branch_enforces_attempt_and_time_limits():
 
 
 def test_planned_non_plan_command_enforces_attempt_and_time_limits():
-    """planned + /fix enforces both MAX_ATTEMPTS and MAX_TOTAL_HOURS."""
-    comments = [
+    """planned + /fix enforces MAX_ATTEMPTS and exempts MAX_TOTAL_HOURS (Bug #119); other commands enforce both."""
+    fix_comments = [
         {"body": "Plan ready\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
         {"body": "/fix", "created_at": "t2", "id": 11, "author_login": "owner"},
     ]
-    base = _review_world(
-        "planned", comments,
+    fix_base = _review_world(
+        "planned", fix_comments,
         last_dispatched_command="/plan", last_dispatched_command_id=10,
     )
 
-    at_limit = dataclasses.replace(base, task=dataclasses.replace(base.task, attempt_count=3))
+    at_limit = dataclasses.replace(fix_base, task=dataclasses.replace(fix_base.task, attempt_count=3))
     action = decide(at_limit)
     assert action.kind == "mark_failed_limit"
     assert action.limit_reason == "attempts"
 
     timed_out = dataclasses.replace(
-        base,
-        task=dataclasses.replace(base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+        fix_base,
+        task=dataclasses.replace(fix_base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
     )
     action = decide(timed_out)
+    assert action.kind == "fix"
+
+    review_comments = [
+        {"body": "Plan ready\n<!-- autoswe-bot -->", "created_at": "t1", "id": 10, "is_bot": True},
+        {"body": "/review", "created_at": "t2", "id": 11, "author_login": "owner"},
+    ]
+    review_base = _review_world(
+        "planned", review_comments,
+        last_dispatched_command="/plan", last_dispatched_command_id=10,
+    )
+    review_timed_out = dataclasses.replace(
+        review_base,
+        task=dataclasses.replace(review_base.task, attempt_count=1, first_dispatched_at=_expired_ts()),
+    )
+    action = decide(review_timed_out)
     assert action.kind == "mark_failed_limit"
     assert action.limit_reason == "time"
 

@@ -246,7 +246,7 @@ def _acquire_pid_lock(pid_path, slug: str) -> bool:
     pid_bytes = str(os.getpid()).encode("ascii")
     for attempt in range(2):
         try:
-            fd = os.open(pid_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            fd = os.open(pid_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             if attempt == 0 and not _is_task_running(slug):
                 # Stale/corrupt PID file was cleaned up by _is_task_running; retry once.
