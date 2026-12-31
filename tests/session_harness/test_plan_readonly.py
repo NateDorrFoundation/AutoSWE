@@ -51,9 +51,9 @@ def context():
 # Direct tool blocking (Write, Edit) — TodoWrite is allowed (progress tracking)
 # --========================================================================
 
-@pytest.mark.parametrize("tool_name", ["Write", "Edit"])
+@pytest.mark.parametrize("tool_name", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
 def test_blocks_write_tools(tool_name, callback, context):
-    """Write, Edit tools must be denied in read_only mode."""
+    """Write, Edit, MultiEdit, and NotebookEdit tools must be denied in read_only mode."""
     result = asyncio.run(
         callback(tool_name, {}, context)
     )
@@ -138,6 +138,21 @@ class TestBashFileMutationBlocking:
         result = _run(callback, "Bash", {"command": "perl -i -pe 's/old/new/g' file.py"}, context)
         assert isinstance(result, PermissionResultDeny)
 
+    @pytest.mark.parametrize("cmd", [
+        "rm file.py",
+        "true && /bin/rm file.py",
+        "mv a b",
+        "cp a b",
+        "chmod +x s.sh",
+        "patch -p1 < f.patch",
+        "python3 -c \"from pathlib import Path; Path('f').write_text('x')\"",
+        "python3 -c \"from pathlib import Path; Path('f').write_bytes(b'x')\"",
+        "find . -exec rm {} +",
+    ])
+    def test_blocks_additional_file_mutations(self, cmd, callback, context):
+        result = _run(callback, "Bash", {"command": cmd}, context)
+        assert isinstance(result, PermissionResultDeny)
+
 
 class TestBashReadOnlyAllowed:
     """Read-only Bash commands must pass through."""
@@ -164,6 +179,22 @@ class TestBashReadOnlyAllowed:
 
     def test_allows_git_diff(self, callback, context):
         result = _run(callback, "Bash", {"command": "git diff HEAD~1"}, context)
+        assert isinstance(result, PermissionResultAllow)
+
+    def test_allows_git_log_quoted_separator(self, callback, context):
+        result = _run(callback, "Bash", {"command": 'git log --format="%h;%s"'}, context)
+        assert isinstance(result, PermissionResultAllow)
+
+    def test_allows_path_qualified_git_status(self, callback, context):
+        result = _run(callback, "Bash", {"command": "/usr/bin/git status"}, context)
+        assert isinstance(result, PermissionResultAllow)
+
+    @pytest.mark.parametrize("cmd", [
+        "grep 'rm ' file.py",
+        "echo 'please patch'",
+    ])
+    def test_allows_mutation_words_in_arguments(self, cmd, callback, context):
+        result = _run(callback, "Bash", {"command": cmd}, context)
         assert isinstance(result, PermissionResultAllow)
 
     def test_allows_redirect_to_devnull(self, callback, context):
@@ -205,6 +236,26 @@ class TestBashGitWriteBlocking:
     def test_blocks_git_c_flag_commit(self, callback, context):
         """git -c flag + commit should still detect the write subcommand."""
         result = _run(callback, "Bash", {"command": "git -c core.autocrlf=input commit -am 'fix'"}, context)
+        assert isinstance(result, PermissionResultDeny)
+
+    @pytest.mark.parametrize("cmd", [
+        "true && git commit -m 'x'",
+        "ls; git push",
+        "echo x | git apply",
+        "git status && git reset --hard",
+    ])
+    def test_blocks_compound_git_write(self, cmd, callback, context):
+        result = _run(callback, "Bash", {"command": cmd}, context)
+        assert isinstance(result, PermissionResultDeny)
+
+    @pytest.mark.parametrize("cmd", [
+        "/usr/bin/git commit -m 'x'",
+        "true && /usr/bin/git add .",
+        '"C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe" push',
+        '"C:/Program Files/Git/cmd/git.exe" push',
+    ])
+    def test_blocks_path_qualified_git_write(self, cmd, callback, context):
+        result = _run(callback, "Bash", {"command": cmd}, context)
         assert isinstance(result, PermissionResultDeny)
 
 
