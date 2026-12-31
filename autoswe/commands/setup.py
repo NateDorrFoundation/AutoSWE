@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
 import sys
 from pathlib import Path
 from urllib import error as url_error
@@ -44,6 +45,19 @@ _ENV_SCHEMA = [
 ]
 
 _ANTHROPIC_KEYS = {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"}
+_SECRET_ENV_KEYS = {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"}
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    """Write a file containing credentials with owner-only permissions on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        path.write_text(content, encoding="utf-8")
+    else:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(path, 0o600)
 
 
 def _prompt(label: str, default: str = "", secret: bool = False) -> str:
@@ -344,7 +358,11 @@ def _wizard_env() -> dict[str, str]:
     for key, default, description in _ENV_SCHEMA:
         if key in _ANTHROPIC_KEYS and not use_custom_anthropic:
             continue
-        val = _prompt(f"  {key} — {description}", default=default)
+        val = _prompt(
+            f"  {key} — {description}",
+            default=default,
+            secret=key in _SECRET_ENV_KEYS,
+        )
         if val != default:
             values[key] = val
 
@@ -366,8 +384,7 @@ def _write_env(path: Path, values: dict[str, str]) -> None:
         lines.append(f"{key}={val}")
         lines.append("")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_secret_file(path, "\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +456,7 @@ def cmd_setup(args, cfg: dict) -> None:
             return
 
         merged = {**existing_repos, **new_repos}
-        REPOS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        REPOS_CONFIG_FILE.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        _write_secret_file(REPOS_CONFIG_FILE, json.dumps(merged, indent=2))
         print(f"\nWrote {REPOS_CONFIG_FILE} ({len(merged)} repo(s)).")
 
     # autoswe.env
