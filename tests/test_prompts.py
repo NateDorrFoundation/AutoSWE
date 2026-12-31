@@ -662,3 +662,153 @@ def test_bundled_review_prompt_includes_schema_note_for_claude_code():
     assert "{{" not in prompt
 
 
+# ---------------------------------------------------------------------------
+# _render_template single-pass substitution (no placeholder injection)
+# ---------------------------------------------------------------------------
+
+
+def test_render_template_empty_replacements_returns_template():
+    from autoswe.harness.prompts import _render_template
+
+    tpl = "Hello {{NAME}}"
+    assert _render_template(tpl, {}) == tpl
+
+
+def test_render_template_does_not_expand_placeholders_in_values():
+    from autoswe.harness.prompts import _render_template
+
+    tpl = "A={{A}} B={{B}}"
+    result = _render_template(tpl, {"{{A}}": "literal {{B}}", "{{B}}": "SECRET"})
+    assert result == "A=literal {{B}} B=SECRET"
+
+
+def test_render_template_preserves_regex_backreferences_verbatim():
+    from autoswe.harness.prompts import _render_template
+
+    tpl = "Body: {{BODY}}"
+    result = _render_template(tpl, {"{{BODY}}": r"keep \1 and \g<0> and \g<name>"})
+    assert result == r"Body: keep \1 and \g<0> and \g<name>"
+
+
+def test_render_template_leaves_unknown_placeholders_untouched():
+    from autoswe.harness.prompts import _render_template
+
+    tpl = "{{KNOWN}} {{UNKNOWN}}"
+    result = _render_template(tpl, {"{{KNOWN}}": "ok"})
+    assert result == "ok {{UNKNOWN}}"
+
+
+def test_build_plan_prompt_no_placeholder_injection(isolated_autoswe_dir, monkeypatch):
+    prompt_dir = isolated_autoswe_dir / "config" / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = prompt_dir / "plan.txt"
+    custom_file.write_text("Body: {{BODY}}\nTool: {{POST_PLAN_TOOL}}\nNote: {{OUTPUT_FORMAT_NOTE}}")
+    _patch_prompts_dir(isolated_autoswe_dir, monkeypatch)
+
+    from autoswe.harness.prompts import build_plan_prompt
+
+    task = {
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 10,
+        "title": "Inject {{POST_PLAN_TOOL}}",
+        "body": "Injected {{POST_PLAN_TOOL}} and {{OUTPUT_FORMAT_NOTE}}",
+        "base_branch": "main",
+    }
+    prompt = build_plan_prompt(
+        task,
+        comments=[],
+        repo_cfg={"plan_prompt": str(custom_file)},
+        tool_names={"post_plan": "REAL_POST_PLAN", "post_question": "REAL_Q", "update_progress": "REAL_P"},
+        output_format_note="REAL_NOTE",
+    )
+    assert "Body: Injected {{POST_PLAN_TOOL}} and {{OUTPUT_FORMAT_NOTE}}" in prompt
+    assert "Tool: REAL_POST_PLAN" in prompt
+    assert "Note: REAL_NOTE" in prompt
+
+
+def test_build_fix_prompt_no_placeholder_injection(isolated_autoswe_dir, monkeypatch):
+    prompt_dir = isolated_autoswe_dir / "config" / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = prompt_dir / "fix.txt"
+    custom_file.write_text("Body: {{BODY}}\nTool: {{UPDATE_PROGRESS_TOOL}}")
+    _patch_prompts_dir(isolated_autoswe_dir, monkeypatch)
+
+    from autoswe.harness.prompts import build_fix_prompt
+
+    task = {
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 11,
+        "title": "T",
+        "body": "Injected {{UPDATE_PROGRESS_TOOL}}",
+    }
+    prompt = build_fix_prompt(
+        task,
+        comments=[],
+        repo_cfg={"fix_prompt": str(custom_file)},
+        tool_names={"post_plan": "REAL_PLAN", "post_question": "REAL_Q", "update_progress": "REAL_PROGRESS"},
+    )
+    assert "Body: Injected {{UPDATE_PROGRESS_TOOL}}" in prompt
+    assert "Tool: REAL_PROGRESS" in prompt
+
+
+def test_build_conflict_resolution_prompt_no_placeholder_injection(isolated_autoswe_dir, monkeypatch):
+    prompt_dir = isolated_autoswe_dir / "config" / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = prompt_dir / "conflict_resolution.txt"
+    custom_file.write_text("Title: {{TITLE}}\nBody: {{BODY}}\nFiles:\n{{CONFLICT_FILES}}")
+    _patch_prompts_dir(isolated_autoswe_dir, monkeypatch)
+
+    from autoswe.harness.prompts import build_conflict_resolution_prompt
+
+    task = {
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 12,
+        "title": "Injected {{CONFLICT_FILES}}",
+        "body": "Injected {{CONFLICT_FILES}}",
+    }
+    prompt = build_conflict_resolution_prompt(
+        task,
+        ["src/real_conflict.py"],
+        repo_cfg={"conflict_resolution_prompt": str(custom_file)},
+    )
+    assert "Title: Injected {{CONFLICT_FILES}}" in prompt
+    assert "Body: Injected {{CONFLICT_FILES}}" in prompt
+    assert "Files:\n- src/real_conflict.py" in prompt
+
+
+def test_build_review_prompt_no_placeholder_injection(isolated_autoswe_dir, monkeypatch):
+    prompt_dir = isolated_autoswe_dir / "config" / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = prompt_dir / "review.txt"
+    custom_file.write_text(
+        "Body: {{BODY}}\nStat: {{DIFF_STAT}}\nDiff: {{DIFF}}\nNote: {{OUTPUT_FORMAT_NOTE}}"
+    )
+    _patch_prompts_dir(isolated_autoswe_dir, monkeypatch)
+
+    from autoswe.harness.prompts import build_review_prompt
+
+    task = {
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 13,
+        "title": "T",
+        "body": "Injected {{DIFF}} and {{OUTPUT_FORMAT_NOTE}}",
+        "base_branch": "main",
+    }
+    prompt = build_review_prompt(
+        task,
+        repo_cfg={"review_prompt": str(custom_file)},
+        diff_stat="Injected {{DIFF}}",
+        diff_text="REAL_DIFF_CONTENT",
+        output_format_note="REAL_REVIEW_NOTE",
+    )
+    assert "Body: Injected {{DIFF}} and {{OUTPUT_FORMAT_NOTE}}" in prompt
+    assert "Stat: Injected {{DIFF}}" in prompt
+    assert "Diff: REAL_DIFF_CONTENT" in prompt
+    assert "Note: REAL_REVIEW_NOTE" in prompt
+
+
+

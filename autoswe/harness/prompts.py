@@ -118,6 +118,20 @@ def _sanitize_paths(text: str, repo_root: str) -> str:
     return pattern.sub(_replace, text_normalized)
 
 
+def _render_template(template: str, replacements: dict[str, str]) -> str:
+    """Substitute ``{{PLACEHOLDER}}`` keys in a single pass.
+
+    Using a compiled alternation regex with a callable replacement ensures
+    values are never re-scanned (preventing placeholder injection between
+    fields) and backslash sequences like ``\\1`` or ``\\g<0>`` in values are
+    inserted verbatim rather than interpreted as regex backreferences.
+    """
+    if not replacements:
+        return template
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)))
+    return pattern.sub(lambda m: replacements[m.group(0)], template)
+
+
 def _format_comments(comments: list[NormalizedComment]) -> str:
     """Format comments for display in prompts (works with NormalizedComment)."""
     if not comments:
@@ -260,10 +274,7 @@ def build_plan_prompt(
         "{{UPDATE_PROGRESS_TOOL}}": _comment_tool_name(tool_names, "update_progress"),
         "{{OUTPUT_FORMAT_NOTE}}": output_format_note,
     }
-    prompt = template
-    for k, v in replacements.items():
-        prompt = prompt.replace(k, v)
-    return prompt
+    return _render_template(template, replacements)
 
 
 def _find_plan_in_comments(comments: list[NormalizedComment] | None) -> str:
@@ -356,10 +367,7 @@ def build_fix_prompt(
         "{{POST_QUESTION_TOOL}}": _comment_tool_name(tool_names, "post_question"),
         "{{UPDATE_PROGRESS_TOOL}}": _comment_tool_name(tool_names, "update_progress"),
     }
-    prompt = template
-    for k, v in replacements.items():
-        prompt = prompt.replace(k, v)
-    return prompt
+    return _render_template(template, replacements)
 
 
 def load_conflict_resolution_prompt(repo_cfg: dict | None = None) -> str:
@@ -434,10 +442,7 @@ def build_conflict_resolution_prompt(
         "{{CONFLICT_FILES}}": conflict_files_text,
         "{{BASE_BRANCH}}": base_branch,
     }
-    prompt = template
-    for k, v in replacements.items():
-        prompt = prompt.replace(k, v)
-    return prompt
+    return _render_template(template, replacements)
 
 
 def load_review_prompt(repo_cfg: dict | None = None) -> str:
@@ -547,7 +552,4 @@ def build_review_prompt(
         "{{BRANCH}}": branch,
         "{{OUTPUT_FORMAT_NOTE}}": output_format_note,
     }
-    prompt = template
-    for k, v in replacements.items():
-        prompt = prompt.replace(k, v)
-    return prompt
+    return _render_template(template, replacements)
