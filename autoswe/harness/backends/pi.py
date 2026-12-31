@@ -59,6 +59,18 @@ from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.harness.backends._common import (
+    MAX_DELTA_CHARS as _MAX_DELTA_CHARS,
+)
+from autoswe.harness.backends._common import (
+    MAX_LINE_BYTES as _MAX_LINE_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STDERR_BYTES as _MAX_STDERR_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STREAM_BYTES as _MAX_STREAM_BYTES,
+)
+from autoswe.harness.backends._common import (
     MCP_COMMENT_TOOL_KINDS as _MCP_COMMENT_TOOL_KINDS,
 )
 from autoswe.harness.backends._common import (
@@ -84,11 +96,6 @@ from autoswe.harness.mcp_config import (
     pi_mcp_json_path,
 )
 
-# Max bytes allowed on stdout/stderr pipes before we truncate and flag the
-# turn as failed.  Prevents pipe-buffer deadlock (~64KB on Linux) and
-# unbounded memory growth when the child produces pathological output.
-# Mirrors codex.py's bound.
-_MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
 _dbg = get_debug_logger()
 
 # Bundled Pi extension that bounds tool results at the source (before
@@ -235,6 +242,7 @@ class _PiAccumulator:
     # process was killed mid-stream).  Keyed by the delta's contentIndex so a
     # multi-block message (text + thinking interleaved) is reassembled in order.
     _delta_by_index: dict[int, list[str]] = field(default_factory=dict)
+    _delta_chars: int = 0
     # Per-contentIndex cumulative character position for delta-progress
     # throttling (see _fire_delta_progress).
     _delta_streamed: dict[int, int] = field(default_factory=dict)
@@ -860,8 +868,12 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
             delta = ame.get("delta")
             if sub == "text_delta" and isinstance(delta, str) and delta:
                 # Natural-language text: accumulate for the RunResult.text
-                # fallback AND fire live progress.
-                acc._delta_by_index.setdefault(index, []).append(delta)
+                # fallback (capped at _MAX_DELTA_CHARS) AND fire live progress.
+                remaining = _MAX_DELTA_CHARS - acc._delta_chars
+                if remaining > 0:
+                    chunk = delta[:remaining]
+                    acc._delta_by_index.setdefault(index, []).append(chunk)
+                    acc._delta_chars += len(chunk)
                 _fire_delta_progress(acc, callback, index, delta)
             elif sub == "thinking_delta" and isinstance(delta, str) and delta:
                 # Reasoning: progress-only, NEVER accumulated into the text
@@ -884,6 +896,7 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
                     acc.text = text
                     # Release accumulated deltas now that authoritative text won.
                     acc._delta_by_index.clear()
+                    acc._delta_chars = 0
                     acc._delta_streamed.clear()
                     acc._delta_fired_at.clear()
                     if callback:
@@ -1185,10 +1198,10 @@ class PiBackend:
                 # Default is 64 KiB: a single JSON event larger than that makes
                 # readline() raise ValueError, which is not a retryable
                 # exception and would crash the poller.  Raise it past
-                # _MAX_STREAM_BYTES so any line the byte budget allows is
+                # _MAX_LINE_BYTES so any line within the single-line budget is
                 # readable; the residual case (line > limit) is caught in
                 # read_stdout_jsonl below.
-                limit=_MAX_STREAM_BYTES + 1,
+                limit=_MAX_LINE_BYTES + 1,
             )
         except FileNotFoundError as e:
             raise RuntimeError(
@@ -1231,7 +1244,7 @@ class PiBackend:
                 log(f"[PI] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
 
         async def read_stderr() -> bytes:
-            """Collect stderr output in chunks, bounded by _MAX_STREAM_BYTES.
+            """Collect stderr output in chunks, bounded by _MAX_STDERR_BYTES.
 
             After the limit is hit, the pipe is drained (discarding data) so
             the child process does not block on a full pipe buffer.
@@ -1245,8 +1258,8 @@ class PiBackend:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
-                if total_bytes > _MAX_STREAM_BYTES:
-                    log(f"[PI] stderr exceeded {_MAX_STREAM_BYTES} bytes — truncating")
+                if total_bytes > _MAX_STDERR_BYTES:
+                    log(f"[PI] stderr exceeded {_MAX_STDERR_BYTES} bytes — truncating")
                     while True:
                         leftover = await process.stderr.read(64 * 1024)
                         if not leftover:
@@ -1263,8 +1276,8 @@ class PiBackend:
             drained (discarding data) so the child does not block.
 
             Also guards the StreamReader limit: the process is spawned with
-            ``limit=_MAX_STREAM_BYTES + 1`` so any line the byte budget
-            allows is readable.  If a single line still exceeds the limit,
+            ``limit=_MAX_LINE_BYTES + 1`` so any line within the single-line
+            budget is readable.  If a single line still exceeds the limit,
             ``readline()`` raises ``ValueError``; we flag the run and drain
             (discarding data) so the child does not block — the run surfaces
             as a backend error (subtype='error'), never a poller crash.
@@ -1278,14 +1291,14 @@ class PiBackend:
                         raw = await process.stdout.readline()
                     except ValueError:
                         # A single JSON event exceeded the StreamReader limit
-                        # (limit=_MAX_STREAM_BYTES + 1).  Fail the run, drain
+                        # (limit=_MAX_LINE_BYTES + 1).  Fail the run, drain
                         # the rest so the child does not block, and let the
                         # returncode/has_error path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
                         log(
                             f"[PI] single JSON line exceeded the StreamReader limit "
-                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                            f"({_MAX_LINE_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
                         )
                         acc.has_error = True
                         # Use read() not readline() — if the child writes
@@ -1359,6 +1372,20 @@ class PiBackend:
         returncode = await process.wait()
         duration = time.monotonic() - t0
 
+        def _redact_stderr(raw_bytes: bytes) -> str:
+            text = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not text:
+                return ""
+            secrets = [str(harness_cfg.get("api_key") or "")]
+            api_key_env_var = _resolve_api_key_env_var(harness_cfg, model)
+            if api_key_env_var and api_key_env_var in env:
+                secrets.append(str(env.get(api_key_env_var) or ""))
+            secrets.append(str(env.get("AUTOSWE_TOKEN") or ""))
+            for secret in secrets:
+                if secret:
+                    text = text.replace(secret, "***")
+            return mask_sensitive(text) or ""
+
         if returncode != 0:
             log(f"[PI] exit={returncode}")
             # Surface pi's stderr so a startup crash (invalid flag, bad model,
@@ -1367,18 +1394,16 @@ class PiBackend:
             # on stdout carries no diagnostic; the real error is here. Redact
             # the api key, AUTOSWE_TOKEN, and credential patterns before
             # logging.
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            stderr_text = _redact_stderr(stderr_bytes)
             if stderr_text:
-                secrets = [str(harness_cfg.get("api_key") or "")]
-                api_key_env_var = _resolve_api_key_env_var(harness_cfg, model)
-                if api_key_env_var and api_key_env_var in env:
-                    secrets.append(str(env.get(api_key_env_var) or ""))
-                secrets.append(str(env.get("AUTOSWE_TOKEN") or ""))
-                for secret in secrets:
-                    if secret:
-                        stderr_text = stderr_text.replace(secret, "***")
-                stderr_text = mask_sensitive(stderr_text) or ""
                 log(f"[PI] stderr (exit={returncode}): {stderr_text[:2000]}")
+        elif b"Extension error" in stderr_bytes:
+            # PI's print-mode writes extension runtime errors to stderr rather
+            # than emitting stdout extension_error events, so surface them even
+            # on rc=0 runs.
+            stderr_text = _redact_stderr(stderr_bytes)
+            if stderr_text:
+                log(f"[WARN][PI] extension error on stderr (exit=0): {stderr_text[:2000]}")
 
         # Determine subtype from exit code and in-stream errors.
         # asyncio.subprocess uses negative values for signal-killed processes

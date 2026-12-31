@@ -534,12 +534,12 @@ def _capture_claude_options(spec):
     return captured["options"]
 
 
-def _claude_post_tool_use_callback(options, matcher: str = "Task|TaskOutput"):
+def _claude_post_tool_use_callback(options, matcher: str = "Task|TaskOutput|Agent"):
     """Return the PostToolUse callback for *matcher* from captured options."""
     matchers = options.hooks["PostToolUse"]
     assert len(matchers) == 2
     by_matcher = {m.matcher: m for m in matchers}
-    assert set(by_matcher) == {"Task|TaskOutput", "Read|Grep|Glob|Bash"}
+    assert set(by_matcher) == {"Task|TaskOutput|Agent", "Read|Grep|Glob|Bash"}
     target = by_matcher[matcher]
     assert len(target.hooks) == 1
     return target.hooks[0]

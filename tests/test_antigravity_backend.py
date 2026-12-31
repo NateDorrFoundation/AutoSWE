@@ -397,9 +397,30 @@ def test_spawn_uses_spec_cwd_and_oversized_stream_limit():
     proc = _MockProcess(stdout=b"")
     _, captured = _full_run(_spec(cwd="/tmp/worktree"), proc)
     assert captured["kwargs"]["cwd"] == "/tmp/worktree"
-    assert captured["kwargs"]["limit"] == agy_mod._MAX_STREAM_BYTES + 1
+    assert captured["kwargs"]["limit"] == agy_mod._MAX_LINE_BYTES + 1
+    assert agy_mod._MAX_STREAM_BYTES == 64 * 1024 * 1024
+    assert agy_mod._MAX_LINE_BYTES == 16 * 1024 * 1024
+    assert agy_mod._MAX_STDERR_BYTES == 16 * 1024 * 1024
+    assert agy_mod._MAX_DELTA_CHARS == 2 * 1024 * 1024
     # Own process group so kill_tree can reach the whole tree (T8).
     assert captured["kwargs"]["start_new_session"] is (os.name != "nt")
+
+
+def test_antigravity_delta_fallback_capped_at_max_delta_chars(monkeypatch):
+    """Retained text_delta fallback stays bounded at _MAX_DELTA_CHARS."""
+    monkeypatch.setattr(agy_mod, "_MAX_DELTA_CHARS", 100)
+    acc = agy_mod._AgyAccumulator()
+    for _ in range(5):
+        agy_mod._parse_line(
+            json.dumps({
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "step_index": 0, "state": "ACTIVE", "text_delta": "z" * 40},
+            }),
+            acc=acc,
+            callback=None,
+        )
+    assert acc._text_chars == 100
+    assert len("".join(acc._text_by_index[0])) == 100
 
 
 # ---------- stream parsing (one test per committed fixture) ----------

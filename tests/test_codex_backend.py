@@ -17,7 +17,6 @@ from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.backends.codex import (
     _BYPASS_APPROVALS_AND_SANDBOX,
     _BYPASS_ENV_VAR,
-    _MAX_STREAM_BYTES,
     CodexBackend,
     _bypass_approvals,
     _CodexAccumulator,
@@ -2151,7 +2150,7 @@ def test_codex_stream_limit_stderr_truncates(monkeypatch):
     async def _run():
         mock_exec = AsyncMock(return_value=proc)
         with patch("asyncio.create_subprocess_exec", mock_exec):
-            monkeypatch.setattr(codex_mod, "_MAX_STREAM_BYTES", small_limit)
+            monkeypatch.setattr(codex_mod, "_MAX_STDERR_BYTES", small_limit)
             return await _run_backend(backend, spec)
 
     result = asyncio.run(_run())
@@ -2262,7 +2261,33 @@ def test_codex_spawn_passes_stream_reader_limit(monkeypatch):
     assert mock_exec.call_count == 1
     # limit is a kwarg to create_subprocess_exec, so it lands in call_args.kwargs
     # (not in the *cmd spread positional args).
-    assert mock_exec.call_args.kwargs.get("limit") == _MAX_STREAM_BYTES + 1
+    from autoswe.harness.backends import codex as codex_mod
+
+    assert mock_exec.call_args.kwargs.get("limit") == codex_mod._MAX_LINE_BYTES + 1
+
+
+def test_codex_delta_fallback_capped_at_max_delta_chars(monkeypatch):
+    """Per-item agent message delta fallback is list-backed and capped at _MAX_DELTA_CHARS."""
+    from autoswe.harness.backends import codex as codex_mod
+
+    monkeypatch.setattr(codex_mod, "_MAX_DELTA_CHARS", 100)
+    acc = codex_mod._CodexAccumulator()
+    for _ in range(5):
+        codex_mod._parse_jsonl_line(
+            json.dumps({"type": "item/agentMessage/delta", "itemId": "m1", "delta": "y" * 40}),
+            acc=acc,
+            callback=None,
+        )
+    assert acc._agent_delta_chars["m1"] == 100
+    assert len("".join(acc._agent_delta_by_id["m1"])) == 100
+    codex_mod._parse_jsonl_line(
+        json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": ""}}),
+        acc=acc,
+        callback=None,
+    )
+    assert "m1" not in acc._agent_delta_by_id
+    assert "m1" not in acc._agent_delta_chars
+    assert len(acc.text_chunks[-1]) == 100
 
 
 def test_codex_large_unicode_jsonl_line_parses_successfully():

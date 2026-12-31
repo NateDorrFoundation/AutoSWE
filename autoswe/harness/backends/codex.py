@@ -56,6 +56,18 @@ from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log
 from autoswe.harness.backends._common import (
+    MAX_DELTA_CHARS as _MAX_DELTA_CHARS,
+)
+from autoswe.harness.backends._common import (
+    MAX_LINE_BYTES as _MAX_LINE_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STDERR_BYTES as _MAX_STDERR_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STREAM_BYTES as _MAX_STREAM_BYTES,
+)
+from autoswe.harness.backends._common import (
     fire_delta_progress as _common_fire_delta_progress,
 )
 from autoswe.harness.backends._common import (
@@ -67,11 +79,6 @@ from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import CLAUDE_COMMENT_TOOL_NAMES, RunResult, RunSpec
 from autoswe.harness.backends.codex_pricing import estimate_cost
 
-# Max bytes allowed on stdout/stderr pipes before we truncate and
-# flag the turn as failed.  Prevents pipe-buffer deadlock (~64KB on
-# Linux) and unbounded memory growth when the child process produces
-# pathological output.
-_MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
 _dbg = get_debug_logger()
 
 # Whether the installed Codex CLI supports --output-last-message.
@@ -157,7 +164,10 @@ class _CodexAccumulator:
     plan_text: str | None = None
     # Per-item-id streaming agent-message text (item/agentMessage/delta).
     # Used only as a fallback when the item.completed carries empty text.
-    _agent_delta_by_id: dict[str, str] = field(default_factory=dict)
+    # Stored as chunk lists (avoids quadratic str +=) and capped per item at
+    # _MAX_DELTA_CHARS.
+    _agent_delta_by_id: dict[str, list[str]] = field(default_factory=dict)
+    _agent_delta_chars: dict[str, int] = field(default_factory=dict)
     # Per-item-id cumulative character position streamed so far (delta progress
     # throttling; see _fire_delta_progress).
     _delta_streamed: dict[str, int] = field(default_factory=dict)
@@ -306,9 +316,12 @@ def _parse_jsonl_line(
             # final item may not exactly equal the concatenated deltas).
             text = item.get("text", "") or ""
             if not text and item_id:
-                text = acc._agent_delta_by_id.pop(item_id, "")
+                chunks = acc._agent_delta_by_id.pop(item_id, None)
+                acc._agent_delta_chars.pop(item_id, None)
+                text = "".join(chunks) if chunks else ""
             else:
                 acc._agent_delta_by_id.pop(item_id, None)
+                acc._agent_delta_chars.pop(item_id, None)
             if text:
                 acc.text_chunks.append(text)
                 if callback:
@@ -351,7 +364,12 @@ def _parse_jsonl_line(
         item_id = _delta_item_id(event)
         delta = _delta_payload(event)
         if delta and item_id:
-            acc._agent_delta_by_id[item_id] = acc._agent_delta_by_id.get(item_id, "") + delta
+            used = acc._agent_delta_chars.get(item_id, 0)
+            remaining = _MAX_DELTA_CHARS - used
+            if remaining > 0:
+                chunk = delta[:remaining]
+                acc._agent_delta_by_id.setdefault(item_id, []).append(chunk)
+                acc._agent_delta_chars[item_id] = used + len(chunk)
 
     elif etype == "item.plan.delta":
         # Plan text stream — progress only, no RunResult impact.
@@ -700,10 +718,10 @@ class CodexBackend:
                 # Default is 64 KiB: a single JSONL line larger than that makes
                 # readline() raise ValueError, which is not in retryable
                 # exceptions (TimeoutError/OSError) and would crash the poller.
-                # Raise it past _MAX_STREAM_BYTES so any line the byte budget
-                # allows is readable; the residual case (line > limit) is
+                # Raise it past _MAX_LINE_BYTES so any line within the single-line
+                # budget is readable; the residual case (line > limit) is
                 # caught in read_stdout_jsonl below.
-                limit=_MAX_STREAM_BYTES + 1,
+                limit=_MAX_LINE_BYTES + 1,
             )
         except FileNotFoundError as e:
             raise RuntimeError(
@@ -737,7 +755,7 @@ class CodexBackend:
                 log(f"[CODEX] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
 
         async def read_stderr() -> bytes:
-            """Collect stderr output in chunks, bounded by _MAX_STREAM_BYTES.
+            """Collect stderr output in chunks, bounded by _MAX_STDERR_BYTES.
 
             After the limit is hit, the pipe is drained (discarding data) so the
             child process does not block on a full pipe buffer.
@@ -751,8 +769,8 @@ class CodexBackend:
                 if not chunk:
                     break
                 total_bytes += len(chunk)
-                if total_bytes > _MAX_STREAM_BYTES:
-                    log(f"[CODEX] stderr exceeded {_MAX_STREAM_BYTES} bytes — truncating")
+                if total_bytes > _MAX_STDERR_BYTES:
+                    log(f"[CODEX] stderr exceeded {_MAX_STDERR_BYTES} bytes — truncating")
                     # Drain remaining data without accumulating to prevent deadlock
                     while True:
                         leftover = await process.stderr.read(64 * 1024)
@@ -771,8 +789,8 @@ class CodexBackend:
             on a full pipe buffer.
 
             Also guards the StreamReader limit: the process is spawned with
-            ``limit=_MAX_STREAM_BYTES + 1`` so any line the byte budget
-            allows is readable.  If a single line still exceeds the limit,
+            ``limit=_MAX_LINE_BYTES + 1`` so any line within the single-line
+            budget is readable.  If a single line still exceeds the limit,
             ``readline()`` raises ``ValueError``; we flag the turn failed and
             drain (discarding data) so the child does not block — the run
             surfaces as a backend error (subtype='error'), never a poller
@@ -786,14 +804,14 @@ class CodexBackend:
                         raw = await process.stdout.readline()
                     except ValueError:
                         # A single JSONL line exceeded the StreamReader limit
-                        # (limit=_MAX_STREAM_BYTES + 1).  Fail the turn, drain
+                        # (limit=_MAX_LINE_BYTES + 1).  Fail the turn, drain
                         # the rest so the child does not block, and let the
                         # returncode/turn_failed path turn this into an error
                         # RunResult instead of letting the ValueError escape
                         # the poller (it is not a retryable exception).
                         log(
                             f"[CODEX] single JSONL line exceeded the StreamReader limit "
-                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                            f"({_MAX_LINE_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
                         )
                         acc.turn_failed = True
                         # Use read() not readline() — if the child writes

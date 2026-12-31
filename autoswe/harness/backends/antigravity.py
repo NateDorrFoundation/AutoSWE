@@ -97,6 +97,18 @@ from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
 from autoswe.harness.backends._common import (
+    MAX_DELTA_CHARS as _MAX_DELTA_CHARS,
+)
+from autoswe.harness.backends._common import (
+    MAX_LINE_BYTES as _MAX_LINE_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STDERR_BYTES as _MAX_STDERR_BYTES,
+)
+from autoswe.harness.backends._common import (
+    MAX_STREAM_BYTES as _MAX_STREAM_BYTES,
+)
+from autoswe.harness.backends._common import (
     MCP_COMMENT_TOOL_KINDS as _MCP_COMMENT_TOOL_KINDS,
 )
 from autoswe.harness.backends._common import (
@@ -130,7 +142,9 @@ _dbg = get_debug_logger()
 # unbounded memory growth when the child produces pathological output.
 # Mirrors codex.py/pi.py's bound; T13 confirmed the CLI itself bounds tool
 # output well below this (largest observed stream line ~10.6 KB).
-_MAX_STREAM_BYTES = 16 * 1024 * 1024  # 16 MB
+# Default per-line StreamReader cap, retained stderr cap, retained delta
+# fallback cap, and stdout wire-byte circuit breaker are imported from
+# _common.py and re-exported as _MAX_* above.
 
 # stderr is only kept for the failure log: retain the TAIL, last N bytes.
 _STDERR_TAIL_BYTES = 64 * 1024
@@ -820,6 +834,7 @@ class _AgyAccumulator:
     # concatenation of all deltas equals result.response), so appending every
     # delta never double-counts.
     _text_by_index: dict[int, list[str]] = field(default_factory=dict)
+    _text_chars: int = 0
     # Per-step_index cumulative char count / fire point for delta-progress
     # throttling (see _fire_delta_progress).
     _delta_streamed: dict[int, int] = field(default_factory=dict)
@@ -1428,8 +1443,13 @@ def _parse_line(line: str, acc: _AgyAccumulator, callback) -> None:
                     index = 0
                 # ACTIVE partials and the DONE remainder are all fresh chunks
                 # (fixture-confirmed: concatenation == result.response), so a
-                # plain append cannot double-count.
-                acc._text_by_index.setdefault(index, []).append(delta)
+                # plain append cannot double-count.  Cap retained fallback
+                # text at _MAX_DELTA_CHARS.
+                remaining = _MAX_DELTA_CHARS - acc._text_chars
+                if remaining > 0:
+                    chunk = delta[:remaining]
+                    acc._text_by_index.setdefault(index, []).append(chunk)
+                    acc._text_chars += len(chunk)
                 _fire_delta_progress(acc, callback, index, delta)
 
         elif step_type == "tool":
@@ -1969,11 +1989,11 @@ class AntigravityBackend:
                     # (pi #251 lesson): a single JSON event larger than the limit
                     # makes readline() raise ValueError, which is not a retryable
                     # exception and would crash the poller.  Raise it past
-                    # _MAX_STREAM_BYTES so any line the byte budget allows is
+                    # _MAX_LINE_BYTES so any line within the single-line budget is
                     # readable; the residual case is caught in read_stdout below.
                     # T13: the CLI bounds tool output itself (largest observed
                     # line ~10.6 KB), so this is headroom, not a tight bound.
-                    limit=_MAX_STREAM_BYTES + 1,
+                    limit=_MAX_LINE_BYTES + 1,
                 )
             except FileNotFoundError as e:
                 # Exec vanished between resolution and spawn, or the resolved
@@ -2034,8 +2054,8 @@ class AntigravityBackend:
                     if not chunk:
                         break
                     total_bytes += len(chunk)
-                    if total_bytes > _MAX_STREAM_BYTES:
-                        log(f"[ANTIGRAVITY] stderr exceeded {_MAX_STREAM_BYTES} bytes — draining remainder")
+                    if total_bytes > _MAX_STDERR_BYTES:
+                        log(f"[ANTIGRAVITY] stderr exceeded {_MAX_STDERR_BYTES} bytes — draining remainder")
                         while True:
                             leftover = await process.stderr.read(64 * 1024)
                             if not leftover:
@@ -2074,7 +2094,7 @@ class AntigravityBackend:
                         except ValueError:
                             log(
                                 f"[ANTIGRAVITY] single JSON line exceeded the StreamReader limit "
-                                f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                                f"({_MAX_LINE_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
                             )
                             acc.error_flag = True
                             # read() not readline(): a pathological child may

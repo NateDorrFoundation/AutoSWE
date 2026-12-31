@@ -210,6 +210,8 @@ Runs the Claude Agent SDK. Supports all capabilities: MCP servers, AskUserQuesti
 
 **Profile fields:** `backend`, `model`, `cli_path`, `anthropic_base_url`, `anthropic_auth_token`, `anthropic_api_key`, `timeout`, `env`.
 
+`SubprocessCLITransport._find_cli()` prefers the SDK's bundled Claude Code CLI unless `cli_path` is explicitly configured (AutoSWE's `_SanitizingTransport` wraps stdout regardless of which binary is used).
+
 **Task-tracking tools (default opt-in):** the backend sets
 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` on the spawned CLI by default (via the SDK
 `env` option). On Agent SDK ≥ 0.2.139 the task-tracking tools
@@ -382,7 +384,7 @@ Ollama, configure the model via `~/.pi/agent/models.json` and no key is needed).
 - `model`: **required** model id or `provider/model` pattern (e.g. `"claude-sonnet-4-5"`, `"anthropic/claude-opus-4-8"`, `"gpt-5.6-sol"`, `"qwen3.6:27b"` for Ollama). There is no built-in default — a missing `model` fails resolution with a `ValueError` (pi would otherwise silently pick a settings default, unacceptable for reproducibility)
 - `provider`: Model provider (e.g. `"anthropic"`, `"openai"`, `"ollama"`) — emits `--provider`
 - `api_key`: API key, injected into the subprocess via the provider's documented environment variable (never emitted via `--api-key` on argv). Sits below profile `env` in precedence. Unknown/custom providers raise `ValueError` — configure their env var via profile `env` instead
-- `thinking`: Reasoning effort level — emits `--thinking`
+- `thinking`: Reasoning effort level — emits `--thinking`. Because available levels vary by provider and model, AutoSWE does not hardcode a default in `pi.py`; for review profiles where supported, configuring `"thinking": "medium"` (and/or setting `thinkingBudgets` in `<agent_dir>/settings.json`) helps prevent runaway thinking token volume on `pi --mode json` (each streamed token emits a full JSON envelope with `usage` + `cost`).
 - `agent_dir`: pi config directory (maps to the `PI_CODING_AGENT_DIR` env var; default `~/.pi/agent`). Sits below profile `env` in precedence
 - `session_dir`: pi session storage directory — emits `--session-dir` (overrides `PI_CODING_AGENT_SESSION_DIR`)
 - `approve_project`: Trust the project (boolean, **default `true`**). Non-interactive pi modes ignore project-local resources unless `--approve` is passed; the dedicated-machine posture is to trust. Set it to `false` on a shared host to drop the flag

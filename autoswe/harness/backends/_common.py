@@ -22,6 +22,14 @@ from collections.abc import Callable
 
 from autoswe.harness.backends.base import RunSpec
 
+# Decoupled subprocess stream bounds shared by CLI backends (pi, codex,
+# antigravity).  Each backend re-exports these as module-level ``_MAX_*``
+# attributes so tests can monkeypatch per-backend limits.
+MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB per single JSONL line
+MAX_STDERR_BYTES = 16 * 1024 * 1024  # 16 MiB retained stderr buffer
+MAX_DELTA_CHARS = 2 * 1024 * 1024  # 2 MiB retained fallback delta buffer
+MAX_STREAM_BYTES = 64 * 1024 * 1024  # 64 MiB total stdout wire-byte breaker
+
 # The three autoswe_comment tools and the logical role each drives:
 # post_plan / post_question set the RunResult already-posted flags;
 # update_progress feeds the live progress callback.

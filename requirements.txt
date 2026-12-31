@@ -1,11 +1,10 @@
-# Tested floor. 0.2.137 is the lowest release that bundles a Claude Code CLI
-# able to run the current generation: it clears `fork_session` (SDK >=0.2.137)
-# and the output_tokens_details / origin / ConversationResetMessage fields
-# (SDK >=0.2.136), and its bundled CLI covers Opus 5 (CLI >=v2.1.219). No upper
-# cap: the Python package is still on the 0.2.x line (the 0.2.x -> 0.3.142 jump
-# is the TypeScript package), so capping adds churn without protection.
-# Minimum CLI to run everything: v2.1.233 (CLAUDE_CODE_ENABLE_TODO_TOOLS floor;
-# also satisfies the Opus 5 floor). tests/test_sdk_version.py enforces this floor.
+# Tested floor. 0.2.203 is the required claude-agent-sdk floor (kept in
+# lockstep with tests/test_sdk_version.py::MIN_SDK_VERSION). It clears
+# `fork_session` and `output_format` (SDK >=0.2.137), output_tokens_details /
+# origin / ConversationResetMessage (SDK >=0.2.136), and bundles a CLI that
+# covers Opus 5 (CLI >=v2.1.219) and CLAUDE_CODE_ENABLE_TODO_TOOLS (v2.1.233).
+# No upper cap: the Python package is still on the 0.2.x line (the
+# 0.2.x -> 0.3.142 jump is the TypeScript package).
 claude-agent-sdk>=0.2.203
 # Matches the mcp 2.x line used by CI and the MCP comment servers
 # (which still keep a 1.x fallback branch for backward compatibility).
