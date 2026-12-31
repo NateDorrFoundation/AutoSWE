@@ -537,8 +537,10 @@ def test_argv_approve_off_via_profile():
 
 
 def test_argv_api_key():
+    """api_key is never emitted on argv (injected via provider env var instead)."""
     cmd = _argv(harness_cfg={"api_key": "sk-test"})
-    assert cmd[cmd.index("--api-key") + 1] == "sk-test"
+    assert "--api-key" not in cmd
+    assert "sk-test" not in cmd
 
 
 def test_argv_no_api_key_when_unset():
@@ -1945,8 +1947,9 @@ def test_run_env_profile_env_and_overrides_precedence(monkeypatch):
     assert env["ONLY_PROFILE"] == "p"
 
 
-def test_run_api_key_not_injected_as_env(monkeypatch):
-    """The api key is passed via --api-key flag, not guessed as a provider env var."""
+def test_run_api_key_injected_as_env_not_argv(monkeypatch):
+    """The api key is injected via the provider env var, never --api-key on argv."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     proc = _mock_process(stdout=_jsonl(
         {"type": "session", "id": "s", "version": 3},
         {"type": "message_end",
@@ -1963,10 +1966,87 @@ def test_run_api_key_not_injected_as_env(monkeypatch):
 
     mock_exec = asyncio.run(_run())
     argv = mock_exec.call_args[0]
-    assert "sk-secret" in argv  # the --api-key flag carries it
+    assert "--api-key" not in argv
+    assert "sk-secret" not in argv
     env = mock_exec.call_args[1]["env"]
-    # It must NOT be injected under a guessed provider env var name.
-    assert env.get("ANTHROPIC_API_KEY") != "sk-secret"
+    assert env["ANTHROPIC_API_KEY"] == "sk-secret"
+
+
+def test_run_api_key_explicit_provider_overrides_model_prefix(monkeypatch):
+    """An explicit profile 'provider' selects the env var over the model prefix."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    proc = _mock_process(stdout=_jsonl(
+        {"type": "session", "id": "s", "version": 3},
+        {"type": "message_end",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+    ), returncode=0)
+
+    async def _run():
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": {
+            "backend": "pi", "model": MODEL, "provider": "openai", "api_key": "sk-openai"}})
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await PiBackend().run(spec)
+        return mock_exec
+
+    mock_exec = asyncio.run(_run())
+    argv = mock_exec.call_args[0]
+    assert "--api-key" not in argv
+    assert "sk-openai" not in argv
+    env = mock_exec.call_args[1]["env"]
+    assert env["OPENAI_API_KEY"] == "sk-openai"
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_run_api_key_precedence_env_and_overrides(monkeypatch):
+    """Precedence: profile 'env' overrides 'api_key'; spec.env_overrides wins overall."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-os")
+    proc = _mock_process(stdout=_jsonl(
+        {"type": "session", "id": "s", "version": 3},
+        {"type": "message_end",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+    ), returncode=0)
+
+    async def _run_case(harness_cfg, env_overrides=None):
+        mock_exec = AsyncMock(return_value=proc)
+        spec = _spec(state={"_harness_cfg": harness_cfg}, env_overrides=env_overrides or {})
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await PiBackend().run(spec)
+        return mock_exec.call_args[1]["env"]["ANTHROPIC_API_KEY"]
+
+    # profile env beats api_key field
+    assert asyncio.run(_run_case({
+        "backend": "pi", "model": MODEL,
+        "api_key": "sk-field",
+        "env": {"ANTHROPIC_API_KEY": "sk-profile-env"},
+    })) == "sk-profile-env"
+
+    # spec.env_overrides beats profile env
+    assert asyncio.run(_run_case({
+        "backend": "pi", "model": MODEL,
+        "api_key": "sk-field",
+        "env": {"ANTHROPIC_API_KEY": "sk-profile-env"},
+    }, env_overrides={"ANTHROPIC_API_KEY": "sk-override"})) == "sk-override"
+
+
+def test_run_api_key_unknown_provider_raises():
+    """Unknown/custom provider with api_key raises ValueError instead of passing --api-key."""
+    spec = _spec(state={"_harness_cfg": {
+        "backend": "pi", "model": "custom/model", "provider": "my-custom-gw", "api_key": "sk-custom"}})
+    with pytest.raises(ValueError, match="--api-key"):
+        asyncio.run(PiBackend().run(spec))
+
+
+def test_run_api_key_missing_provider_and_no_prefix_raises():
+    """Missing provider and model without '/' with api_key raises ValueError."""
+    spec = _spec(
+        model="claude-sonnet-4-5",
+        state={"_harness_cfg": {
+            "backend": "pi", "model": "claude-sonnet-4-5", "api_key": "sk-secret"}},
+    )
+    with pytest.raises(ValueError, match="--api-key"):
+        asyncio.run(PiBackend().run(spec))
 
 
 # ---------- Phase 1: agent-dir mcp.json + comment-server env routing ----------

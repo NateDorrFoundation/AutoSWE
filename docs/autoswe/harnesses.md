@@ -22,7 +22,7 @@ A **harness profile** bundles a coding backend (`claude_code`, `codex`, `pi`, `a
 | `anthropic_auth_token` | No | (from env) | Auth token (Claude Code only) |
 | `anthropic_api_key` | No | (from env) | API key (Claude Code only) |
 | `provider` | No | — | Model provider (pi only): e.g. `"anthropic"`, `"openai"`, `"ollama"`. Emits `--provider` (pi resolves a settings default when unset) |
-| `api_key` | No | — | API key (pi only): emitted via `--api-key`, which overrides environment variables per the pi docs. The key is *not* also injected as an env var |
+| `api_key` | No | — | API key (pi only): injected into the subprocess via the provider's documented environment variable (e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), never passed on argv via `--api-key`. Sits below profile `env` in precedence. Unknown/custom providers raise `ValueError` — set their env var via profile `env` instead |
 | `thinking` | No | — | Reasoning effort level (pi only): emitted via `--thinking` |
 | `agent_dir` | No | — | pi config directory (pi only): maps to the `PI_CODING_AGENT_DIR` env var (pi's config-directory override; default `~/.pi/agent`). Sits below profile `env` in precedence |
 | `session_dir` | No | — | pi session storage directory (pi only): emitted via `--session-dir` (overrides `PI_CODING_AGENT_SESSION_DIR`) |
@@ -168,9 +168,9 @@ a self-hosted OpenAI-compatible endpoint via `OPENAI_API_BASE`).
   spawned CLI only (never the poller's own process environment).
 - **Codex** — merged into the `codex exec` subprocess environment.
 - **pi** — merged into the `pi --mode json` subprocess environment. The named
-  `agent_dir` field (`PI_CODING_AGENT_DIR`) sits *below* `env`, so `env` can
-  still redirect pi's config directory. The API key is *not* injected as an env
-  var — the `api_key` field is carried on the `--api-key` flag instead.
+  `agent_dir` field (`PI_CODING_AGENT_DIR`) and `api_key` field (mapped to the
+  provider's documented env var, never passed on argv via `--api-key`) sit
+  *below* `env`, so `env` can still override either.
 - **antigravity** — merged into the `agy` subprocess environment. The named
   `gemini_api_key` field (`GEMINI_API_KEY`) sits *below* `env`. The per-task
   MCP comment-server `env` block also rides this env (the MCP child inherits
@@ -182,7 +182,7 @@ a self-hosted OpenAI-compatible endpoint via `OPENAI_API_BASE`).
 |-------------|-------|----|-------------|
 | 1. `spec.env_overrides` (internal) | 1. `spec.env_overrides` (internal) | 1. `spec.env_overrides` (internal) | 1. `spec.env_overrides` (internal) |
 | 2. profile `env` | 2. profile `env` | 2. profile `env` | 2. profile `env` |
-| 3. backend defaults (e.g. `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, Anthropic creds) | 3. api-key fields (`OPENAI_API_KEY` / `CODEX_API_KEY`) | 3. named fields (`agent_dir` → `PI_CODING_AGENT_DIR`) | 3. named fields (`gemini_api_key` → `GEMINI_API_KEY`) |
+| 3. backend defaults (e.g. `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, Anthropic creds) | 3. api-key fields (`OPENAI_API_KEY` / `CODEX_API_KEY`) | 3. named fields (`agent_dir` → `PI_CODING_AGENT_DIR`, `api_key` → provider env var) | 3. named fields (`gemini_api_key` → `GEMINI_API_KEY`) |
 | 4. inherited `os.environ` | 4. inherited `os.environ` | 4. inherited `os.environ` | 4. inherited `os.environ` |
 
 So a profile `env` value overrides a backend default but loses to the internal
@@ -364,7 +364,7 @@ Access is instead controlled by a single explicit switch, `bypass_approvals` (pr
 Shells out to `pi --mode json` (the pi CLI subprocess — the official SDK is
 TypeScript-only, so the CLI is the transport, the same shape as Codex). Maps
 `RunSpec` to pi flags (`--model`, `--provider`, `--thinking`, a mode-derived
-`--tools` allowlist, `--exclude-tools`, `--approve`, `--api-key`, and the
+`--tools` allowlist, `--exclude-tools`, `--approve`, and the
 session flags below) and parses the JSON event stream (one JSON object per line
 on stdout) into a `RunResult`. `RunResult.text` is sourced from the last
 assistant `message_end`'s text blocks (falling back to the accumulated
@@ -373,15 +373,15 @@ assistant `message_end`'s text blocks (falling back to the accumulated
 
 **Requirements:** `pi` CLI on PATH (`npm i -g @earendil-works/pi-coding-agent`).
 The provider/model/API key come from the `provider`, `model`, and `api_key`
-profile fields (the key is passed via `--api-key`, which overrides environment
-variables; for local providers such as Ollama, configure the model via
-`~/.pi/agent/models.json` and no key is needed).
+profile fields (the key is injected via the provider's documented environment
+variable, never passed via `--api-key` on argv; for local providers such as
+Ollama, configure the model via `~/.pi/agent/models.json` and no key is needed).
 
 **Profile fields:**
 - `backend`: `"pi"` (required)
 - `model`: **required** model id or `provider/model` pattern (e.g. `"claude-sonnet-4-5"`, `"anthropic/claude-opus-4-8"`, `"gpt-5.6-sol"`, `"qwen3.6:27b"` for Ollama). There is no built-in default — a missing `model` fails resolution with a `ValueError` (pi would otherwise silently pick a settings default, unacceptable for reproducibility)
 - `provider`: Model provider (e.g. `"anthropic"`, `"openai"`, `"ollama"`) — emits `--provider`
-- `api_key`: API key, emitted via `--api-key` (overrides environment variables). Not injected as an env var
+- `api_key`: API key, injected into the subprocess via the provider's documented environment variable (never emitted via `--api-key` on argv). Sits below profile `env` in precedence. Unknown/custom providers raise `ValueError` — configure their env var via profile `env` instead
 - `thinking`: Reasoning effort level — emits `--thinking`
 - `agent_dir`: pi config directory (maps to the `PI_CODING_AGENT_DIR` env var; default `~/.pi/agent`). Sits below profile `env` in precedence
 - `session_dir`: pi session storage directory — emits `--session-dir` (overrides `PI_CODING_AGENT_SESSION_DIR`)
@@ -510,7 +510,7 @@ from an *exact* session id (not an earlier message), the "branch from a
 known-good message" follow-up is not applicable here.
 
 **Command mapping:**
-- Fresh run: `pi --mode json [--model <model>] [--provider <p>] [--thinking <lvl>] --tools <derived> [--exclude-tools ask_question,...] [--approve] [--api-key <k>] [--system-prompt <t>] [--append-system-prompt <t>] [--session-dir <d>] --session-id <uuid4> -- <prompt>` (subprocess `cwd` set to the worktree — pi has no `-C`)
+- Fresh run: `pi --mode json [--model <model>] [--provider <p>] [--thinking <lvl>] --tools <derived> [--exclude-tools ask_question,...] [--approve] [--system-prompt <t>] [--append-system-prompt <t>] [--session-dir <d>] --session-id <uuid4> -- <prompt>` (subprocess `cwd` set to the worktree — pi has no `-C`)
 - Resume: same, with `--session <spec.resume>` in place of `--session-id`
 - Fork: same, with `--fork <spec.resume> --session-id <new uuid4>` (only when `spec.fork_session` and `spec.resume` are both set)
 

@@ -81,7 +81,7 @@
   },
 
   "pi-gpt": {
-    "_comment": "Alternative: pi with an OpenAI model — the api_key is passed via the --api-key flag (or leave it unset and rely on the provider's env var, e.g. OPENAI_API_KEY, via profile `env`)",
+    "_comment": "Alternative: pi with an OpenAI model — the api_key is injected via the provider's env var (e.g. OPENAI_API_KEY), never passed on argv (or leave it unset and set the env var via profile `env`)",
     "backend": "pi",
     "model": "gpt-5.6-terra",
     "provider": "openai",

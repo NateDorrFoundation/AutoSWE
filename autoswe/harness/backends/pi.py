@@ -94,6 +94,62 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
 # run): the read_write set, since a /fix run is a full-work phase.
 _DEFAULT_TOOLS = _MODE_TOOLS["read_write"]
 
+# Mapping from pi provider id (auth.json key in docs/pi/providers.md) to the
+# environment variable pi reads for that provider's API key.  Used to inject
+# profile ``api_key`` via subprocess env instead of ``--api-key`` on argv
+# (which exposes the secret in process listings).
+_PROVIDER_API_KEY_ENV: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "ant-ling": "ANT_LING_API_KEY",
+    "azure-openai-responses": "AZURE_OPENAI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "nvidia": "NVIDIA_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "amazon-bedrock": "AWS_BEARER_TOKEN_BEDROCK",
+    "mistral": "MISTRAL_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "cloudflare-ai-gateway": "CLOUDFLARE_API_KEY",
+    "cloudflare-workers-ai": "CLOUDFLARE_API_KEY",
+    "xai": "XAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "vercel-ai-gateway": "AI_GATEWAY_API_KEY",
+    "zai": "ZAI_API_KEY",
+    "zai-coding-cn": "ZAI_CODING_CN_API_KEY",
+    "opencode": "OPENCODE_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
+    "radius": "RADIUS_API_KEY",
+    "huggingface": "HF_TOKEN",
+    "fireworks": "FIREWORKS_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "baseten": "BASETEN_API_KEY",
+    "kimi-coding": "KIMI_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "minimax-cn": "MINIMAX_CN_API_KEY",
+    "qwen-token-plan": "QWEN_TOKEN_PLAN_API_KEY",
+    "qwen-token-plan-individual": "QWEN_TOKEN_PLAN_API_KEY",
+    "qwen-token-plan-cn": "QWEN_TOKEN_PLAN_CN_API_KEY",
+    "xiaomi": "XIAOMI_API_KEY",
+    "xiaomi-token-plan-cn": "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "xiaomi-token-plan-ams": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+}
+
+
+def _resolve_api_key_env_var(harness_cfg: dict, model: str) -> str | None:
+    """Resolve the provider API key environment variable name for a pi run.
+
+    Checks ``harness_cfg["provider"]`` first; if empty and ``model`` uses the
+    ``provider/model`` form, falls back to the prefix before ``/``.  Returns
+    ``None`` when the provider is unknown/custom or cannot be determined.
+    """
+    provider = str(harness_cfg.get("provider") or "").strip().lower()
+    if not provider and "/" in model:
+        provider = model.split("/", 1)[0].strip().lower()
+    return _PROVIDER_API_KEY_ENV.get(provider)
+
+
 # ask_question is ALWAYS excluded: there is no per-tool approval callback in
 # --mode json (no "can_use_tool" capability), so a non-interactive run can
 # block on it indefinitely.  It is appended to the --exclude-tools list
@@ -600,12 +656,9 @@ def _build_argv(
     if bool(harness_cfg.get("approve_project", True)):
         cmd.append("--approve")
 
-    # API key (overrides environment).  The env-precedence handling for the
-    # key also happens in the subprocess env below; the --api-key flag makes
-    # it explicit and wins over env vars per docs/pi/usage.md.
-    api_key = str(harness_cfg.get("api_key") or "").strip()
-    if api_key:
-        cmd.extend(["--api-key", api_key])
+    # API key is NOT passed via --api-key on argv (exposes secrets in process
+    # listings).  PiBackend._run_async injects it into the subprocess env via
+    # the provider's documented environment variable (_PROVIDER_API_KEY_ENV).
 
     # Session flags (fresh / resume / fork).
     if spec.fork_session and spec.resume:
@@ -1068,23 +1121,35 @@ class PiBackend:
         pi_path, prefix_args = _resolve_pi_executable(spec.cli_path)
         cmd = _build_argv(spec, harness_cfg, pi_path, prefix_args, pinned_id)
 
-        # Build environment.  Precedence identical in spirit to the other
-        # backends: os.environ < named profile fields < profile "env" <
-        # spec.env_overrides.  Two notes that make pi's chain slightly
-        # different:
-        #   - The API key is NOT injected as an env var: pi's ``--api-key``
-        #     flag (emitted above from the same harness_cfg) already carries
-        #     it and "overrides environment variables" (docs/pi/usage.md), so
-        #     guessing a provider-specific env var name would be redundant
-        #     and unverified.
-        #   - The agent_dir profile field IS a named env field: it maps to
-        #     PI_CODING_AGENT_DIR (pi's config-directory override; default
-        #     ~/.pi/agent).  It sits below profile "env", so an operator can
-        #     still redirect pi's config via ``"env": {"PI_CODING_AGENT_DIR": …}``.
+        # Build environment.  Precedence matches the other backends:
+        # os.environ < named profile fields (agent_dir, api_key) < profile
+        # "env" < spec.env_overrides.
+        #   - ``agent_dir`` maps to PI_CODING_AGENT_DIR (pi's config-directory
+        #     override; default ~/.pi/agent).  It sits below profile "env", so
+        #     an operator can still redirect pi's config via
+        #     ``"env": {"PI_CODING_AGENT_DIR": …}``.
+        #   - ``api_key`` is injected into the provider's documented env var
+        #     (_PROVIDER_API_KEY_ENV) instead of ``--api-key`` on argv so the
+        #     secret is never exposed in process listings.  Profile "env" and
+        #     spec.env_overrides still win over it.
         env = dict(os.environ)
         agent_dir = str(harness_cfg.get("agent_dir") or "").strip()
         if agent_dir:
             env["PI_CODING_AGENT_DIR"] = agent_dir
+        api_key = str(harness_cfg.get("api_key") or "").strip()
+        if api_key:
+            env_var = _resolve_api_key_env_var(harness_cfg, model)
+            if not env_var:
+                provider_label = str(harness_cfg.get("provider") or "").strip() or (
+                    model.split("/", 1)[0].strip() if "/" in model else "<unset>"
+                )
+                raise ValueError(
+                    f"Cannot inject pi 'api_key' for provider '{provider_label}': "
+                    "pi no longer passes api_key via --api-key on argv (to avoid "
+                    "exposing secrets in process listings). Configure the provider's "
+                    "API key environment variable via profile 'env' instead."
+                )
+            env[env_var] = api_key
         env.update(harness_cfg.get("env") or {})
         if spec.env_overrides:
             env.update(spec.env_overrides)
@@ -1336,7 +1401,7 @@ class PiBackend:
             # MCP/adapter failure, session-store error) is diagnosable instead
             # of the opaque `stream did not reach agent_end`. The JSON stream
             # on stdout carries no diagnostic; the real error is here. Redact
-            # the api key (passed via --api-key) before logging.
+            # the api key before logging.
             stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             if stderr_text:
                 api_key = str(harness_cfg.get("api_key") or "")
