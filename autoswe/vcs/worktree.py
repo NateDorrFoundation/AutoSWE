@@ -94,6 +94,17 @@ def get_remote_branch_sha(
     return None
 
 
+def get_git_head(wt: Path) -> str | None:
+    """Return git HEAD SHA of the worktree, or None on error."""
+    result = subprocess.run(
+        ["git", "-C", str(wt), "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=10, **GIT_TEXT_ARGS,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    return None
+
+
 def _worktrees_root(cfg: dict) -> Path:
     """Absolute path to the worktrees directory."""
     worktree_dir = cfg.get("WORKTREE_DIR", "worktrees")

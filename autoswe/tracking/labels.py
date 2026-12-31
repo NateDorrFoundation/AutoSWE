@@ -105,6 +105,30 @@ _CMD_TO_KIND = {
     "/abort": "abort",
 }
 
+# Action kind → slash command (reverse of _CMD_TO_KIND, excluding pure
+# bookkeeping commands skip/abort that emit() handles directly).
+_KIND_TO_COMMAND = {
+    kind: cmd
+    for cmd, kind in _CMD_TO_KIND.items()
+    if kind not in ("skip", "abort")
+}
+
+# Action kind → phase name (for last_phase / resume_phase)
+_KIND_TO_PHASE = {
+    "plan": "plan",
+    "fix": "fix",
+    "retry": "fix",
+}
+
+# Slash command → phase name. Used for a /retry that REPLAYED a command: the
+# replayed command's phase, not the literal "retry" (fix) — so a replayed /plan
+# records last_phase="plan" and the running label reads planning, not fixing.
+_COMMAND_TO_PHASE = {
+    "/plan": "plan",
+    "/fix": "fix",
+    "/review": "review",
+}
+
 
 def running_status_for(
     kind: str,

@@ -14,6 +14,9 @@ from autoswe.core.logging_utils import log
 from autoswe.orch.types import Action, Effect, World
 from autoswe.tracking.comments import BOT_MARKER
 from autoswe.tracking.labels import (
+    _COMMAND_TO_PHASE,
+    _KIND_TO_COMMAND,
+    _KIND_TO_PHASE,
     COMPLETED_STATUSES,
     REVIEW_BLOCKING_STATUSES,
     SHIPPING_BLOCKING_STATUSES,
@@ -23,33 +26,6 @@ from autoswe.tracking.labels import (
 
 if TYPE_CHECKING:
     from autoswe.orch.run import DispatchResult
-
-# Action kind → slash command (mirror of _CMD_TO_KIND in labels.py)
-_KIND_TO_COMMAND = {
-    "plan": "/plan",
-    "fix": "/fix",
-    "ship_pr": "/pr",
-    "sync_branch": "/sync",
-    "catchup": "/catchup",
-    "retry": "/retry",
-    "review": "/review",
-}
-
-# Action kind → phase name (for last_phase / resume_phase)
-_KIND_TO_PHASE = {
-    "plan": "plan",
-    "fix": "fix",
-    "retry": "fix",
-}
-
-# Slash command → phase name. Used for a /retry that REPLAYED a command: the
-# replayed command's phase, not the literal "retry" (fix) — so a replayed /plan
-# records last_phase="plan" and the running label reads planning, not fixing.
-_COMMAND_TO_PHASE = {
-    "/plan": "plan",
-    "/fix": "fix",
-    "/review": "review",
-}
 
 
 def _field_lifecycle_patch(
@@ -173,6 +149,31 @@ def _resolve_branch(owner: str, repo: str, issue_num: int, plan_branch: str | No
         return f"autoswe/issue-{issue_num}"
 
 
+def parse_done_summary(done_content: str) -> tuple[str, str | None]:
+    """Split ``DONE_SUMMARY\\t<summary>\\t<sha>`` into ``(summary, commit_sha)``.
+
+    The LAST tab separates the commit SHA so tabs/newlines inside the
+    LLM-generated summary are preserved.
+    """
+    rest = done_content[len("DONE_SUMMARY\t"):]
+    tab_idx = rest.rfind("\t")
+    if tab_idx >= 0:
+        return rest[:tab_idx].strip(), rest[tab_idx + 1:].strip()
+    return rest.strip(), None
+
+
+def _build_pr_body(task, fix_summary: str = "") -> str:
+    """Build a PR description from task metadata and optional fix summary."""
+    body_parts = [f"Fixes #{task.issue_number}"]
+    issue_body = task.body or ""
+    if issue_body:
+        body_parts.append(f"**Issue:**\n\n{issue_body}")
+    if fix_summary:
+        body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
+    body_parts.append("\nOpened by autoSWE.")
+    return "\n\n".join(body_parts)
+
+
 def _parse_tests_failed(done_content: str) -> tuple[str, str | None]:
     """Split ``TESTS_FAILED\t<detail>\t<sha>`` into (detail, sha).
 
@@ -207,14 +208,7 @@ def _build_completion_comment(
     branch = _resolve_branch(task_owner, task_repo, issue_num, plan_branch, provider)
 
     if done_content.startswith("DONE_SUMMARY\t"):
-        rest = done_content[len("DONE_SUMMARY\t") :]
-        tab_idx = rest.rfind("\t")
-        if tab_idx >= 0:
-            summary = rest[:tab_idx].strip()
-            commit_sha = rest[tab_idx + 1 :].strip()
-        else:
-            summary = rest.strip()
-            commit_sha = None
+        summary, commit_sha = parse_done_summary(done_content)
 
         lines = [f"Completed with command `{pending_command}`."]
 
@@ -580,15 +574,7 @@ def emit(
         # (issue #308, supersedes #196). Same rule as the original
         # auto-create-PR-after-fix path below.
         pr_base = task.plan_branch or task.base_branch
-        body_parts = [f"Fixes #{task.issue_number}"]
-        issue_body = task.body or ""
-        fix_summary = task.fix_summary or ""
-        if issue_body:
-            body_parts.append(f"**Issue:**\n\n{issue_body}")
-        if fix_summary:
-            body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
-        body_parts.append("\nOpened by autoSWE.")
-        pr_body = "\n\n".join(body_parts)
+        pr_body = _build_pr_body(task, task.fix_summary or "")
         return (
             # Clear the flag before re-attempting: if the create_pr effect
             # below defers again (a flapping build going pending/red between
@@ -856,9 +842,7 @@ def emit(
         # the LLM-generated summary are preserved (the last tab separates
         # the summary from the commit SHA).
         if effective_kind in ("fix", "retry") and done.startswith("DONE_SUMMARY\t"):
-            summary_rest = done[len("DONE_SUMMARY\t"):]
-            tab_idx = summary_rest.rfind("\t")
-            summary_text = summary_rest[:tab_idx].strip() if tab_idx >= 0 else summary_rest.strip()
+            summary_text, _ = parse_done_summary(done)
             if summary_text:
                 queue_patch["fix_summary"] = summary_text
 
@@ -887,16 +871,7 @@ def emit(
             # (issue #308, supersedes #196 — the PR merges back into the
             # reference branch, keeping the branching model clean).
             pr_base = action.plan_branch or task.plan_branch or task.base_branch
-            # Build PR body from task data for context
-            body_parts = [f"Fixes #{task.issue_number}"]
-            issue_body = task.body or ""
-            fix_summary = queue_patch.get("fix_summary", "") or ""
-            if issue_body:
-                body_parts.append(f"**Issue:**\n\n{issue_body}")
-            if fix_summary:
-                body_parts.append(f"**Fix Summary:**\n\n{fix_summary}")
-            body_parts.append("\nOpened by autoSWE.")
-            pr_body = "\n\n".join(body_parts)
+            pr_body = _build_pr_body(task, queue_patch.get("fix_summary", "") or "")
             effects.append(
                 Effect(
                     kind="create_pr",

@@ -72,6 +72,23 @@ def _find_slash_command(
     return None, None, "", 0
 
 
+def _parse_allowlist(raw: object) -> set[str]:
+    """Normalize an allowlist configured as str, set, list, or tuple."""
+    if not raw:
+        return set()
+    if isinstance(raw, str):
+        return {a.strip() for a in raw.split(",") if a.strip()}
+    if isinstance(raw, (set, frozenset, list, tuple)):
+        return {str(a).strip() for a in raw if str(a).strip()}
+    return {a.strip() for a in str(raw).split(",") if a.strip()}
+
+
+def _resolve_allowlist(cfg: dict, repo_cfg: dict) -> set[str]:
+    """Return the active author allowlist (repo override beats global)."""
+    repo_allowed = _parse_allowlist(repo_cfg.get("allowed_authors", ""))
+    return repo_allowed or _parse_allowlist(cfg.get("ALLOWED_AUTHORS", set()))
+
+
 def _is_author_allowed(
     author_login: str, cfg: dict, repo_cfg: dict, raw_author_login: str = "",
 ) -> bool:
@@ -82,14 +99,7 @@ def _is_author_allowed(
     ``ALLOWED_AUTHORS=Natedorr`` still matches when the comment author
     has been normalized to ``OWNER``.
     """
-    allowed_raw = cfg.get("ALLOWED_AUTHORS", set())
-    repo_override = repo_cfg.get("allowed_authors", "")
-    repo_allowed = (
-        {a.strip() for a in str(repo_override).split(",") if a.strip()}
-        if repo_override
-        else set()
-    )
-    active = repo_allowed or allowed_raw
+    active = _resolve_allowlist(cfg, repo_cfg)
     if not active:
         return True
     if author_login in active:
@@ -178,13 +188,14 @@ def _has_new_user_comment_after(comments: tuple, after_id: int | str | None) -> 
     )
 
 
-def _elapsed_hours_since(iso_ts: str | None) -> float | None:
+def _elapsed_hours_since(iso_ts: str | None, now: datetime | None = None) -> float | None:
     """Hours elapsed since iso_ts, or None if ts is unset."""
     if not iso_ts:
         return None
     try:
         dt = datetime.fromisoformat(iso_ts)
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 3600
+        current = now if now is not None else datetime.now(timezone.utc)
+        return (current - dt).total_seconds() / 3600
     except (ValueError, TypeError):
         return None
 
@@ -443,14 +454,7 @@ def _check_restart_or_guard(
     #   - If no allowlist is configured, anyone can restart (original behavior).
     if has_new_user and slash_cmd is None:
         # Determine if an allowlist is active
-        active_allowlist = cfg.get("ALLOWED_AUTHORS", set())
-        repo_override = repo_cfg.get("allowed_authors", "")
-        repo_allowed = (
-            {a.strip() for a in str(repo_override).split(",") if a.strip()}
-            if repo_override
-            else set()
-        )
-        allowlist_active = bool(repo_allowed or active_allowlist)
+        allowlist_active = bool(_resolve_allowlist(cfg, repo_cfg))
 
         if allowlist_active:
             # Find the latest new non-bot comment to check its author.

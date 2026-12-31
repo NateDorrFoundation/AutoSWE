@@ -29,7 +29,7 @@ from autoswe.core.logging_utils import get_debug_logger, init_issue_logger, log,
 from autoswe.core.queue_store import load_queue, save_queue
 from autoswe.core.slug import make_slug, slug_to_filename
 from autoswe.orch.decide import decide
-from autoswe.orch.emit import emit
+from autoswe.orch.emit import emit, parse_done_summary
 from autoswe.orch.run import PURE_ACTION_KINDS, DispatchResult, run
 from autoswe.orch.types import ApiState, TaskState, World
 from autoswe.providers.adapter import apply_effect, read_api, read_ci
@@ -260,22 +260,28 @@ def _acquire_pid_lock(pid_path, slug: str) -> bool:
     return False
 
 
+def _read_pid_or_clean(pid_path) -> int | None:
+    """Read an integer PID from *pid_path*, unlinking corrupt/unreadable files."""
+    try:
+        return int(pid_path.read_text().strip())
+    except (ValueError, FileNotFoundError, OSError):
+        pid_path.unlink(missing_ok=True)
+        return None
+
+
 def _is_task_running(slug: str) -> bool:
     """Check if a task currently has a PID file for a running process."""
     pid_path = RUNNING_DIR / f"{slug_to_filename(slug)}.pid"
     if not pid_path.exists():
         return False
-    try:
-        pid = int(pid_path.read_text().strip())
-        if _is_pid_alive(pid):
-            return True
-        # Stale PID — clean up
-        pid_path.unlink(missing_ok=True)
+    pid = _read_pid_or_clean(pid_path)
+    if pid is None:
         return False
-    except (ValueError, FileNotFoundError, OSError):
-        # Corrupt or gone — clean up
-        pid_path.unlink(missing_ok=True)
-        return False
+    if _is_pid_alive(pid):
+        return True
+    # Stale PID — clean up
+    pid_path.unlink(missing_ok=True)
+    return False
 
 
 def _repo_stem_prefix(owner: str, repo: str, provider: str) -> str:
@@ -300,15 +306,13 @@ def _is_repo_locked(owner: str, repo: str, provider: str) -> str | None:
     stem_prefix = _repo_stem_prefix(owner, repo, provider)
     for pid_path in RUNNING_DIR.iterdir():
         if pid_path.name.endswith(".pid") and pid_path.stem.startswith(stem_prefix):
-            try:
-                pid = int(pid_path.read_text().strip())
-                if _is_pid_alive(pid):
-                    return pid_path.stem
-                # Dead PID — clean up
-                pid_path.unlink(missing_ok=True)
-            except (ValueError, FileNotFoundError, OSError):
-                # Corrupt/gone — clean up
-                pid_path.unlink(missing_ok=True)
+            pid = _read_pid_or_clean(pid_path)
+            if pid is None:
+                continue
+            if _is_pid_alive(pid):
+                return pid_path.stem
+            # Dead PID — clean up
+            pid_path.unlink(missing_ok=True)
     return None
 
 
@@ -567,10 +571,7 @@ def _finalize_handler(
     try:
         commit_sha = None
         if done_content.startswith("DONE_SUMMARY\t"):
-            rest = done_content[len("DONE_SUMMARY\t"):]
-            tab_idx = rest.rfind("\t")
-            if tab_idx >= 0:
-                commit_sha = rest[tab_idx + 1:].strip()
+            _, commit_sha = parse_done_summary(done_content)
         result_data = {
             "command": action.kind,
             "status": new_status,
@@ -759,10 +760,8 @@ def _recover_orphaned_worktrees(cfg: dict, queue: dict, repos_cfg: dict) -> None
         if not pid_path.exists():
             continue
 
-        try:
-            pid = int(pid_path.read_text().strip())
-        except (ValueError, OSError):
-            pid_path.unlink(missing_ok=True)
+        pid = _read_pid_or_clean(pid_path)
+        if pid is None:
             continue
 
         if _is_pid_alive(pid):
