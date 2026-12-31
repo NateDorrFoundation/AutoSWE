@@ -58,6 +58,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
+from autoswe.harness.backends._common import (
+    MCP_COMMENT_TOOL_KINDS as _MCP_COMMENT_TOOL_KINDS,
+)
+from autoswe.harness.backends._common import (
+    coerce_args as _coerce_args,
+)
+from autoswe.harness.backends._common import (
+    fire_delta_progress as _common_fire_delta_progress,
+)
+from autoswe.harness.backends._common import (
+    mcp_comment_active as _mcp_comment_active,
+)
+from autoswe.harness.backends._common import (
+    resolve_cli_path,
+    resolve_windows_shim,
+)
 from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
@@ -174,18 +190,6 @@ _MCP_COMMENT_TOOL_NAMES: tuple[str, ...] = (
 # name, dashes -> underscores; "autoswe_comment" passes through unchanged).
 # It is a container that takes {tool, args} just like the generic "mcp" tool.
 _MCP_COMMENT_NAMESPACE_PROXY_NAME = "mcp__autoswe_comment"
-
-
-def _mcp_comment_active(spec: RunSpec) -> bool:
-    """True when the run's ``spec.mcp_servers`` names the autoswe_comment server.
-
-    This is the Phase 2 trigger: it both injects the three tool names into the
-    --tools allowlist (via _tools_for_spec) and, when observed on the stream,
-    feeds the RunResult.plan_posted / question_posted flags.
-    """
-    servers = spec.mcp_servers or {}
-    cfg = servers.get("autoswe_comment") if isinstance(servers, dict) else None
-    return isinstance(cfg, dict)
 
 
 # ---------- Streaming accumulator ----------
@@ -550,12 +554,7 @@ def _resolve_pi_executable(cli_path: str | None) -> tuple[str, list[str]]:
     path = (cli_path or "").strip()
     if not path:
         path = shutil.which("pi") or "pi"
-    # On native Windows (os.name == "nt") the npm install resolves to a
-    # .cmd/.bat shim that CreateProcess cannot run directly — invoke through
-    # `cmd /c`.
-    if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
-        return path, ["cmd", "/c"]
-    return path, []
+    return resolve_windows_shim(path)
 
 
 def _tools_for_spec(spec: RunSpec) -> list[str]:
@@ -724,35 +723,7 @@ def _assistant_text(message: dict) -> str:
     return "\n".join(p for p in parts if p)
 
 
-# The three autoswe_comment tools and the accumulator flag / progress action
-# each drives.  ``post_plan`` / ``post_question`` set the RunResult
-# already-posted flags (the comment is already on the thread); ``update_progress``
-# fires the live progress callback with its body.
-_MCP_COMMENT_TOOL_KINDS: tuple[tuple[str, str], ...] = (
-    ("post_plan", "plan"),
-    ("post_question", "question"),
-    ("update_progress", "progress"),
-)
-
-
-def _coerce_args(value) -> dict:
-    """Coerce a tool-call ``args`` value into a dict.
-
-    The pi-mcp-adapter accepts a proxy's ``args`` as either an object or a JSON
-    string ("object args; JSON string also accepted" — the generic ``mcp`` tool's
-    documented shape), so the nested args may arrive either way.  Returns ``{}``
-    for anything that is not (or does not parse into) a dict.
-    """
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except (json.JSONDecodeError, ValueError):
-            return {}
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
+# The three autoswe_comment tools and their logical roles (shared via _common).
 
 
 def _classify_mcp_comment_call(event: dict) -> tuple[str | None, str]:
@@ -837,14 +808,7 @@ def _fire_delta_progress(acc: _PiAccumulator, callback, index: int, delta: str) 
     first delta for a content index and again once the accumulated text has
     grown by ~80 chars since the last fire (mirrors codex._fire_delta_progress).
     """
-    if not callback or not delta:
-        return
-    streamed = acc._delta_streamed.get(index, 0) + len(delta)
-    acc._delta_streamed[index] = streamed
-    fired_at = acc._delta_fired_at.get(index, -1)
-    if fired_at < 0 or streamed - fired_at >= 80:
-        acc._delta_fired_at[index] = streamed
-        callback(delta[:120])
+    _common_fire_delta_progress(acc._delta_streamed, acc._delta_fired_at, callback, index, delta)
 
 
 def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
@@ -1118,7 +1082,7 @@ class PiBackend:
                 "'anthropic/claude-sonnet-4-5' or a configured model id."
             )
 
-        pi_path, prefix_args = _resolve_pi_executable(spec.cli_path)
+        pi_path, prefix_args = _resolve_pi_executable(resolve_cli_path(spec, harness_cfg))
         cmd = _build_argv(spec, harness_cfg, pi_path, prefix_args, pinned_id)
 
         # Build environment.  Precedence matches the other backends:

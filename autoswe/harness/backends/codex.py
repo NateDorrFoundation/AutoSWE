@@ -55,6 +55,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log
+from autoswe.harness.backends._common import (
+    fire_delta_progress as _common_fire_delta_progress,
+)
+from autoswe.harness.backends._common import (
+    resolve_cli_path,
+    resolve_windows_shim,
+)
 from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import CLAUDE_COMMENT_TOOL_NAMES, RunResult, RunSpec
@@ -91,9 +98,7 @@ def _resolve_codex_executable(cli_path: str | None = None) -> tuple[str, list[st
     path = (cli_path or "").strip()
     if not path:
         path = shutil.which("codex") or "codex"
-    if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
-        return path, ["cmd", "/c"]
-    return path, []
+    return resolve_windows_shim(path)
 
 
 def _probe_output_last_message_support() -> bool:
@@ -449,19 +454,9 @@ def _fire_delta_progress(acc: _CodexAccumulator, callback, event: dict, prefix: 
     delta = _delta_payload(event)
     if not delta:
         return
-    # Throttle on cumulative growth: re-fire once ~80 chars have streamed
-    # since the last progress line for this item.  Track two positions:
-    #   _delta_streamed — total chars streamed so far (running total)
-    #   _delta_fired_at — the streamed position at which progress last fired
-    # Firing when (streamed - fired_at) >= 80 means small deltas (the common
-    # case) still surface progress as they accumulate, instead of only when a
-    # single delta happens to be >= 80 chars.
-    streamed = acc._delta_streamed.get(item_id, 0) + len(delta)
-    acc._delta_streamed[item_id] = streamed
-    fired_at = acc._delta_fired_at.get(item_id, -1)
-    if fired_at < 0 or streamed - fired_at >= 80:
-        acc._delta_fired_at[item_id] = streamed
-        callback(f"{prefix}{delta[:120]}")
+    _common_fire_delta_progress(
+        acc._delta_streamed, acc._delta_fired_at, callback, item_id, delta, prefix=prefix
+    )
 
 
 def _read_last_message_file(path: str) -> str | None:
@@ -603,7 +598,7 @@ class CodexBackend:
         bypass = _bypass_approvals(harness_cfg)
 
         # Build the command
-        codex_path, prefix_args = _resolve_codex_executable(spec.cli_path)
+        codex_path, prefix_args = _resolve_codex_executable(resolve_cli_path(spec, harness_cfg))
         cmd: list[str] = [*prefix_args, codex_path, "exec"]
 
         # --- Resume mode has a different flag set than exec ---

@@ -26,7 +26,6 @@ from autoswe.harness.backends.antigravity import (
     _build_argv,
     _classify_mcp_comment_call,
     _finalize,
-    _kill_tree,
     _mcp_comment_active,
     _parse_line,
     _resolve_agy_executable,
@@ -399,7 +398,7 @@ def test_spawn_uses_spec_cwd_and_oversized_stream_limit():
     _, captured = _full_run(_spec(cwd="/tmp/worktree"), proc)
     assert captured["kwargs"]["cwd"] == "/tmp/worktree"
     assert captured["kwargs"]["limit"] == agy_mod._MAX_STREAM_BYTES + 1
-    # Own process group so _kill_tree can reach the whole tree (T8).
+    # Own process group so kill_tree can reach the whole tree (T8).
     assert captured["kwargs"]["start_new_session"] is (os.name != "nt")
 
 
@@ -856,7 +855,11 @@ def test_runner_cancel_kills_tree_and_propagates(monkeypatch):
     hang = asyncio.Event()  # never set: the readers would block forever
     proc = _MockProcess(hang=hang)
     killed: list = []
-    monkeypatch.setattr(agy_mod, "_kill_tree", lambda p: killed.append(p))
+
+    async def spy_kill_tree(process):
+        killed.append(process)
+
+    monkeypatch.setattr(agy_mod, "kill_tree", spy_kill_tree)
 
     async def main():
         async def fake_exec(*argv, **kwargs):
@@ -889,10 +892,10 @@ def test_timeout_kills_tree_and_removes_temp_schema(monkeypatch):
     proc = _MockProcess(hang=hang)
     killed: list = []
 
-    def spy_kill_tree(process):
+    async def spy_kill_tree(process):
         killed.append(process)
 
-    monkeypatch.setattr(agy_mod, "_kill_tree", spy_kill_tree)
+    monkeypatch.setattr(agy_mod, "kill_tree", spy_kill_tree)
     schema = {"type": "object"}
     result, captured = _full_run(
         _spec(timeout=0, output_format={"type": "json_schema", "schema": schema}), proc
@@ -901,40 +904,6 @@ def test_timeout_kills_tree_and_removes_temp_schema(monkeypatch):
     assert killed == [proc]
     schema_path = _schema_path_from(captured["argv"])
     assert schema_path and not os.path.exists(schema_path)
-
-
-def test_kill_tree_posix_uses_killpg(monkeypatch):
-    # POSIX: the whole process group gets SIGKILL (T8-confirmed no orphans).
-    calls: list = []
-    monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", lambda pid: 4242, raising=False)
-    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False)
-    monkeypatch.setattr(agy_mod.signal, "SIGKILL", 9, raising=False)
-    _kill_tree(_MockProcess())
-    assert calls == [(4242, agy_mod.signal.SIGKILL)]
-
-
-def test_kill_tree_windows_uses_taskkill(monkeypatch):
-    runs: list = []
-    monkeypatch.setattr(agy_mod.os, "name", "nt")
-    monkeypatch.setattr(
-        agy_mod.subprocess, "run",
-        lambda cmd, **kw: runs.append(cmd),
-    )
-    _kill_tree(_MockProcess())
-    assert runs == [["taskkill", "/T", "/F", "/PID", "4242"]]
-
-
-def test_kill_tree_falls_back_when_group_gone(monkeypatch):
-    def boom(pid):
-        raise ProcessLookupError
-    monkeypatch.setattr(agy_mod.os, "name", "posix")
-    monkeypatch.setattr(agy_mod.os, "getpgid", boom, raising=False)
-    monkeypatch.setattr(agy_mod.os, "killpg", lambda pgid, sig: None, raising=False)
-    monkeypatch.setattr(agy_mod.signal, "SIGKILL", 9, raising=False)
-    proc = _MockProcess()
-    _kill_tree(proc)  # must not raise
-    assert proc.killed
 
 
 def test_backend_contract():
@@ -1260,7 +1229,10 @@ def test_run_reclaims_staged_dir_on_failure_and_kill():
     monkey_slack = patch.object(agy_mod, "_HARD_TIMEOUT_SLACK", 0)
     hang = asyncio.Event()
     proc2 = _MockProcess(hang=hang)
-    with monkey_slack, patch.object(agy_mod, "_kill_tree", lambda p: None):
+    async def _noop_kill(process):
+        return None
+
+    with monkey_slack, patch.object(agy_mod, "kill_tree", _noop_kill):
         result2, captured2 = _full_run(_spec(timeout=0, mode="read_write"), proc2)
     assert result2.subtype == "killed"
     path2 = _settings_path_from(captured2["argv"])

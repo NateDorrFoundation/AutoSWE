@@ -70,7 +70,7 @@ cost signal in ``logs/<slug>/``.
 ``--print-timeout`` is set to ``spec.timeout`` seconds so the CLI ends cleanly
 with a terminal ``result`` before our hard kill (``asyncio.wait_for`` uses
 ``spec.timeout + 30`` as the backstop).  On that hard-kill path we kill the
-**process tree** (``_kill_tree``): ``agy`` spawns child processes, and
+**process tree** (``kill_tree``): ``agy`` spawns child processes, and
 ``process.kill()`` alone would orphan them under the ``cmd``/powershell shim.
 
 Session identity is the ``conversation_id`` carried on ``init`` and echoed on
@@ -85,7 +85,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -97,6 +96,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoswe.core.logging_utils import get_debug_logger, log, mask_sensitive
+from autoswe.harness.backends._common import (
+    MCP_COMMENT_TOOL_KINDS as _MCP_COMMENT_TOOL_KINDS,
+)
+from autoswe.harness.backends._common import (
+    coerce_args as _coerce_args,
+)
+from autoswe.harness.backends._common import (
+    fire_delta_progress as _common_fire_delta_progress,
+)
+from autoswe.harness.backends._common import (
+    mcp_comment_active as _mcp_comment_active,
+)
+from autoswe.harness.backends._common import (
+    resolve_cli_path,
+    resolve_windows_shim,
+)
+from autoswe.harness.backends._proc_kill import kill_tree
 from autoswe.harness.backends._stream_stats import StreamStats
 from autoswe.harness.backends.base import RunResult, RunSpec
 from autoswe.harness.mcp_config import (
@@ -298,15 +314,9 @@ ANTIGRAVITY_COMMENT_TOOL_NAMES: dict[str, str] = {
     "update_progress": "mcp_autoswe_comment_update_progress",
 }
 
-# Logical role per tool (mirrors pi's _MCP_COMMENT_TOOL_KINDS): post_plan /
+# Logical role per tool (shared with pi/codex via _common): post_plan /
 # post_question set the RunResult already-posted flags; update_progress feeds
 # the live progress callback.
-_MCP_COMMENT_TOOL_KINDS: tuple[tuple[str, str], ...] = (
-    ("post_plan", "plan"),
-    ("post_question", "question"),
-    ("update_progress", "progress"),
-)
-
 # eager tool name -> role, for the classifier's direct-shape branch.
 _ROLE_BY_EAGER_TOOL: dict[str, str] = {
     ANTIGRAVITY_COMMENT_TOOL_NAMES[bare]: kind for bare, kind in _MCP_COMMENT_TOOL_KINDS
@@ -318,24 +328,6 @@ _ROLE_BY_EAGER_TOOL: dict[str, str] = {
 # registration is the primary path; this is the built-in fallback if a future
 # CLI keeps the tools lazy despite the config.
 _LAZY_PROXY_TOOL_NAME = "call_mcp_tool"
-
-
-def _coerce_args(value) -> dict:
-    """Coerce a lazy-proxy ``Arguments`` value into a dict (pi's twin).
-
-    ``Arguments`` may arrive as an object or as a JSON string; returns ``{}``
-    for anything that is not (or does not parse into) a dict.
-    """
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except (json.JSONDecodeError, ValueError):
-            return {}
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
 
 
 def _classify_mcp_comment_call(step: dict) -> tuple[str | None, str]:
@@ -377,18 +369,6 @@ def _classify_mcp_comment_call(step: dict) -> tuple[str | None, str]:
     if not isinstance(body, str):
         body = ""
     return role, body
-
-
-def _mcp_comment_active(spec: RunSpec) -> bool:
-    """True when the run's ``spec.mcp_servers`` names the autoswe_comment server.
-
-    The Phase 5 trigger, mirroring ``pi.py:_mcp_comment_active``: it both
-    merges the stable entry into the agy global config and routes the entry's
-    per-task ``env`` block into the subprocess env (never the file).
-    """
-    servers = spec.mcp_servers or {}
-    cfg = servers.get("autoswe_comment") if isinstance(servers, dict) else None
-    return isinstance(cfg, dict)
 
 
 # The only keys autoSWE ever writes into the global mcpServers map.  An owned
@@ -920,10 +900,10 @@ def _resolve_agy_executable(cli_path: str | None) -> tuple[str, list[str]]:
             "the absolute agy path (e.g. ~/.local/bin/agy) — agy is not on "
             "the default non-login shell PATH."
         )
-    lowered = path.lower()
-    if lowered.endswith((".cmd", ".bat")):
-        return "cmd", ["/c", path]
-    if lowered.endswith(".ps1"):
+    _, shim_prefix = resolve_windows_shim(path, require_nt=False)
+    if shim_prefix:
+        return shim_prefix[0], [*shim_prefix[1:], path]
+    if path.lower().endswith(".ps1"):
         return "powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
     if explicit and not os.path.exists(path):
         # A PATH lookup result is trusted (which() already verified it); an
@@ -1371,14 +1351,7 @@ def _fire_delta_progress(acc: _AgyAccumulator, callback, index: int, delta: str)
     first delta for a step index and again once the accumulated text has grown
     by ~80 chars since the last fire (mirrors pi/codex).
     """
-    if not callback or not delta:
-        return
-    streamed = acc._delta_streamed.get(index, 0) + len(delta)
-    acc._delta_streamed[index] = streamed
-    fired_at = acc._delta_fired_at.get(index, -1)
-    if fired_at < 0 or streamed - fired_at >= 80:
-        acc._delta_fired_at[index] = streamed
-        callback(delta[:120])
+    _common_fire_delta_progress(acc._delta_streamed, acc._delta_fired_at, callback, index, delta)
 
 
 def _parse_line(line: str, acc: _AgyAccumulator, callback) -> None:
@@ -1719,41 +1692,6 @@ def _finalize(
 # ---------- Process-tree kill ----------
 
 
-# The same tree-kill gap still exists in pi.py (bare process.kill()); tracked
-# in #327 — do not copy that pattern.
-def _kill_tree(process) -> None:
-    """Kill the agy process AND its descendants.
-
-    ``agy`` spawns children (tool shells; and on Windows it may run under a
-    ``cmd``/powershell shim), so ``process.kill()`` would leave orphans.
-    POSIX: the subprocess is spawned with ``start_new_session=True`` so it is
-    its own process-group leader and ``os.killpg`` reaches the whole tree
-    (spike T8 confirmed the group kill leaves no orphans and the child `sleep`
-    dies with it).  Windows: ``taskkill /T /F /PID`` walks the tree —
-    implemented here but windows-pending until the Phase 6 parity pass.
-    Best-effort: falls back to ``process.kill()`` when the group/pid is
-    already gone; never raises (callers are on the timeout path).
-    """
-    pid = process.pid
-    try:
-        if os.name == "nt":
-            # taskkill /T kills the pid and its child tree; /F forces.
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(pid)],
-                capture_output=True,
-                check=False,
-            )
-        else:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        # Group already gone or killpg unavailable for this pid — fall back to
-        # killing just the direct child.
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
-
-
 # ---------- AntigravityBackend ----------
 
 
@@ -1913,9 +1851,7 @@ class AntigravityBackend:
 
         # _resolve_agy_executable raises RuntimeError (non-retryable) when
         # nothing resolves — a config error that surfaces once.
-        exe, prefix_argv = _resolve_agy_executable(
-            str(spec.cli_path or harness_cfg.get("cli_path") or "").strip()
-        )
+        exe, prefix_argv = _resolve_agy_executable(resolve_cli_path(spec, harness_cfg))
         # Phase 6 §6.2: warn once per process when the installed CLI is below
         # MIN_AGY_VERSION — guidance only, the run proceeds regardless.  The
         # full invocation (exe + shim prefix) must be threaded: a `.cmd`/`.ps1`
@@ -2027,7 +1963,7 @@ class AntigravityBackend:
                     # There is no -C flag: the subprocess cwd is the ONLY
                     # workspace lever (T12).
                     cwd=spec.cwd,
-                    # Own the process group so _kill_tree can reach the whole
+                    # Own the process group so kill_tree can reach the whole
                     # tree on the hard-kill path (T8).
                     start_new_session=(os.name != "nt"),
                     # StreamReader limit threads to BOTH stdout and stderr pipes
@@ -2197,7 +2133,7 @@ class AntigravityBackend:
                 # below would then never run and the agy process tree would be
                 # orphaned on every cancel/retry (the exact #327 gap).  Kill the
                 # tree before propagating the cancellation.
-                _kill_tree(process)
+                await kill_tree(process)
                 log("[ANTIGRAVITY] run cancelled — killed process tree")
                 raise
             except asyncio.TimeoutError:
@@ -2205,7 +2141,7 @@ class AntigravityBackend:
                 # backstop.  Kill the whole tree (a plain process.kill() would
                 # orphan agy's children / only hit the cmd shim on Windows).
                 killed = True
-                _kill_tree(process)
+                await kill_tree(process)
                 log(
                     f"[ANTIGRAVITY] hard timeout after {spec.timeout + _HARD_TIMEOUT_SLACK}s "
                     "— killed process tree (the CLI's own --print-timeout did not fire)"
