@@ -464,6 +464,97 @@ def _advisory_mcp_lock(config_path: Path):
         yield
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Check if a PID is actually a running process (mirrors loop._is_pid_alive)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes  # deferred import: Windows-only
+        import ctypes.wintypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+def _atomic_write_text(path: Path, payload: str) -> None:
+    """Atomically write *payload* to *path* via same-directory temp + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Atomic replace, not a truncating open("w"): the advisory lock
+    # serialises autoSWE *writers*, but the agy child reads WITHOUT it,
+    # so a concurrent rewrite could be caught mid-truncation by a
+    # freshly-spawned agy (torn/empty config, server silently missing).
+    # Same-directory temp + os.replace means a reader only ever sees the
+    # old or the new complete file (atomic rename on POSIX; Windows
+    # os.replace replaces despite open read handles).
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_name, path)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _mcp_leases_path(config_path: Path) -> Path:
+    """Return the sibling lease-tracking file for *config_path*."""
+    return config_path.with_name(config_path.name + ".leases.json")
+
+
+def _load_live_mcp_leases(leases_path: Path) -> dict[str, dict]:
+    """Load active MCP leases, pruning entries for dead PIDs or invalid shapes."""
+    try:
+        raw = leases_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as e:
+        log(f"[WARN][ANTIGRAVITY] could not read MCP leases {leases_path} ({e}); starting fresh")
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        log(f"[WARN][ANTIGRAVITY] MCP leases {leases_path} is not valid JSON ({e}); starting fresh")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    live: dict[str, dict] = {}
+    for lease_id, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        keys = entry.get("keys")
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or pid <= 0
+            or not _is_pid_alive(pid)
+        ):
+            continue
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            continue
+        live[lease_id] = {"pid": pid, "keys": keys}
+    return live
+
+
 def _merge_antigravity_mcp_config(owned_entries: dict[str, dict]) -> None:
     """Entry-scoped merge of autoSWE's servers into the agy global mcp_config.
 
@@ -494,7 +585,9 @@ def _merge_antigravity_mcp_config(owned_entries: dict[str, dict]) -> None:
 
 
 def _merge_antigravity_mcp_config_locked(
-    owned_entries: dict[str, dict], path: Path
+    owned_entries: dict[str, dict],
+    path: Path,
+    keep_keys: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Read-merge-prune-write core, called under ``_lock_file_exclusive``."""
     existing: dict = {}
@@ -525,7 +618,7 @@ def _merge_antigravity_mcp_config_locked(
         servers = {}
     servers.update(owned_entries)
     for key in _OWNED_MCP_KEYS:
-        if key not in owned_entries:
+        if key not in owned_entries and key not in keep_keys:
             servers.pop(key, None)
     existing["mcpServers"] = servers
 
@@ -534,30 +627,93 @@ def _merge_antigravity_mcp_config_locked(
         # Idempotent: stable values, stable bytes — skip the write.
         return
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic replace, not a truncating open("w"): the advisory lock
-        # serialises autoSWE *writers*, but the agy child reads WITHOUT it,
-        # so a concurrent rewrite could be caught mid-truncation by a
-        # freshly-spawned agy (torn/empty config, server silently missing).
-        # Same-directory temp + os.replace means a reader only ever sees the
-        # old or the new complete file (atomic rename on POSIX; Windows
-        # os.replace replaces despite open read handles).
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-            os.replace(tmp_name, path)
-        except OSError:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        _atomic_write_text(path, payload)
         log(f"[ANTIGRAVITY] wrote autoswe_comment config to {path}")
     except OSError as e:
         log(f"[WARN][ANTIGRAVITY] could not write {path}: {e} — MCP tools may be unavailable (text fallback)")
+
+
+def _acquire_antigravity_mcp_lease(owned_entries: dict[str, dict]) -> str | None:
+    """Register a PID-tracked lease for *owned_entries* and merge the config."""
+    path = antigravity_mcp_config_path()
+    with _advisory_mcp_lock(path):
+        leases_path = _mcp_leases_path(path)
+        leases = _load_live_mcp_leases(leases_path)
+        lease_id = uuid.uuid4().hex
+        leases[lease_id] = {
+            "pid": os.getpid(),
+            "keys": sorted(k for k in owned_entries if k in _OWNED_MCP_KEYS),
+        }
+        active_keys = {
+            k
+            for entry in leases.values()
+            for k in entry["keys"]
+            if k in _OWNED_MCP_KEYS
+        }
+        returned_id: str | None = lease_id
+        try:
+            _atomic_write_text(leases_path, json.dumps(leases, indent=2) + "\n")
+        except OSError as e:
+            log(f"[WARN][ANTIGRAVITY] could not write MCP leases {leases_path}: {e}")
+            returned_id = None
+        _merge_antigravity_mcp_config_locked(
+            owned_entries, path, keep_keys=active_keys
+        )
+        return returned_id
+
+
+def _release_antigravity_mcp_lease(lease_id: str | None) -> None:
+    """Release *lease_id* and prune any owned keys no longer held by live leases."""
+    if not lease_id:
+        return
+    path = antigravity_mcp_config_path()
+    try:
+        with _advisory_mcp_lock(path):
+            leases_path = _mcp_leases_path(path)
+            leases = _load_live_mcp_leases(leases_path)
+            leases.pop(lease_id, None)
+            active_keys = {
+                k
+                for entry in leases.values()
+                for k in entry["keys"]
+                if k in _OWNED_MCP_KEYS
+            }
+            if not leases:
+                try:
+                    leases_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    log(f"[WARN][ANTIGRAVITY] could not remove MCP leases {leases_path}: {e}")
+            else:
+                try:
+                    _atomic_write_text(leases_path, json.dumps(leases, indent=2) + "\n")
+                except OSError as e:
+                    log(f"[WARN][ANTIGRAVITY] could not update MCP leases {leases_path}: {e}")
+
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except (FileNotFoundError, OSError, UnicodeDecodeError):
+                return
+            try:
+                existing = json.loads(raw)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(existing, dict):
+                return
+            servers = existing.get("mcpServers")
+            if not isinstance(servers, dict):
+                return
+            for key in _OWNED_MCP_KEYS:
+                if key not in active_keys:
+                    servers.pop(key, None)
+            payload = json.dumps(existing, indent=2) + "\n"
+            if payload == raw:
+                return
+            _atomic_write_text(path, payload)
+            log(f"[ANTIGRAVITY] released MCP lease and updated {path}")
+    except OSError as e:
+        log(f"[WARN][ANTIGRAVITY] could not release MCP lease in {path}: {e}")
 
 
 # ---------- Read-only mode table (Phase 4, spike §0.3 / plan §4.3) ----------
@@ -1795,357 +1951,361 @@ class AntigravityBackend:
         # servers preserved) and best-effort (a write failure logs and the
         # run degrades to the text fallback).
         mcp_servers = spec.mcp_servers or {}
-        if _mcp_comment_active(spec):
-            comment_cfg = mcp_servers.get("autoswe_comment")
-            inline_cfg = mcp_servers.get("autoswe_inline_comment") \
-                if isinstance(mcp_servers, dict) else None
-            # Seeded from the spec-mandated builder so the backend and
-            # ``build_antigravity_mcp_config`` can never drift (the builder
-            # owns the launch triple, timeoutSeconds and the eager tools;
-            # cwd is its autoSWE-checkout-root, not spec.cwd — the builder
-            # already pins that).
-            owned: dict[str, dict] = dict(
-                build_antigravity_mcp_config(
-                    sys.executable, str(autoswe_repo_root())
-                )["mcpServers"]
-            )
-            if isinstance(inline_cfg, dict):
-                # Verbatim launch bits (no eager ``tools`` block — lazy is
-                # fine for the review-only inline server).  ``env`` is
-                # stripped: it must never reach the file.  ``cwd`` is added
-                # even though ``build_mcp_inline_comment_server`` omits it:
-                # agy spawns with cwd=spec.cwd (the target worktree) and the
-                # entry's cwd defaults to that when unset
-                # (docs/antigravity/mcp.md), where
-                # ``python -m mcp_servers.autoswe_inline_comment_server``
-                # cannot resolve — the mcp_servers package lives at the
-                # autoSWE checkout root, same lever as the primary entry.
-                owned["autoswe_inline_comment"] = {
-                    **{k: v for k, v in inline_cfg.items() if k != "env"},
-                    "cwd": str(autoswe_repo_root()),
-                }
-                inline_env = inline_cfg.get("env")
-                if isinstance(inline_env, dict):
-                    env.update(inline_env)
-            if isinstance(comment_cfg, dict):
-                server_env = comment_cfg.get("env")
-                if isinstance(server_env, dict):
-                    env.update(server_env)
-            _merge_antigravity_mcp_config(owned)
-
-        run_mode = str(spec.mode or "read_write")
-        read_only = run_mode in _READ_ONLY_MODES
-        if read_only:
-            enforcement = "settings-deny"
-        elif run_mode == "read_write" and bool(harness_cfg.get("skip_permissions", True)):
-            enforcement = "skip-flag"
-        else:
-            enforcement = "none(expected)"
-
-        log(
-            f"[ANTIGRAVITY] running model={model} mode={run_mode} "
-            f"enforcement={enforcement} "
-            f"conversation={'NEW' if not spec.resume else spec.resume[:8]} "
-            f"fork=ignored(no primitive) schema={'yes' if schema_path else 'no'}"
-        )
-
-        t0 = time.monotonic()
+        mcp_lease_id: str | None = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                # There is no -C flag: the subprocess cwd is the ONLY
-                # workspace lever (T12).
-                cwd=spec.cwd,
-                # Own the process group so _kill_tree can reach the whole
-                # tree on the hard-kill path (T8).
-                start_new_session=(os.name != "nt"),
-                # StreamReader limit threads to BOTH stdout and stderr pipes
-                # (pi #251 lesson): a single JSON event larger than the limit
-                # makes readline() raise ValueError, which is not a retryable
-                # exception and would crash the poller.  Raise it past
-                # _MAX_STREAM_BYTES so any line the byte budget allows is
-                # readable; the residual case is caught in read_stdout below.
-                # T13: the CLI bounds tool output itself (largest observed
-                # line ~10.6 KB), so this is headroom, not a tight bound.
-                limit=_MAX_STREAM_BYTES + 1,
+            if _mcp_comment_active(spec):
+                comment_cfg = mcp_servers.get("autoswe_comment")
+                inline_cfg = mcp_servers.get("autoswe_inline_comment") \
+                    if isinstance(mcp_servers, dict) else None
+                # Seeded from the spec-mandated builder so the backend and
+                # ``build_antigravity_mcp_config`` can never drift (the builder
+                # owns the launch triple, timeoutSeconds and the eager tools;
+                # cwd is its autoSWE-checkout-root, not spec.cwd — the builder
+                # already pins that).
+                owned: dict[str, dict] = dict(
+                    build_antigravity_mcp_config(
+                        sys.executable, str(autoswe_repo_root())
+                    )["mcpServers"]
+                )
+                if isinstance(inline_cfg, dict):
+                    # Verbatim launch bits (no eager ``tools`` block — lazy is
+                    # fine for the review-only inline server).  ``env`` is
+                    # stripped: it must never reach the file.  ``cwd`` is added
+                    # even though ``build_mcp_inline_comment_server`` omits it:
+                    # agy spawns with cwd=spec.cwd (the target worktree) and the
+                    # entry's cwd defaults to that when unset
+                    # (docs/antigravity/mcp.md), where
+                    # ``python -m mcp_servers.autoswe_inline_comment_server``
+                    # cannot resolve — the mcp_servers package lives at the
+                    # autoSWE checkout root, same lever as the primary entry.
+                    owned["autoswe_inline_comment"] = {
+                        **{k: v for k, v in inline_cfg.items() if k != "env"},
+                        "cwd": str(autoswe_repo_root()),
+                    }
+                    inline_env = inline_cfg.get("env")
+                    if isinstance(inline_env, dict):
+                        env.update(inline_env)
+                if isinstance(comment_cfg, dict):
+                    server_env = comment_cfg.get("env")
+                    if isinstance(server_env, dict):
+                        env.update(server_env)
+                mcp_lease_id = _acquire_antigravity_mcp_lease(owned)
+
+            run_mode = str(spec.mode or "read_write")
+            read_only = run_mode in _READ_ONLY_MODES
+            if read_only:
+                enforcement = "settings-deny"
+            elif run_mode == "read_write" and bool(harness_cfg.get("skip_permissions", True)):
+                enforcement = "skip-flag"
+            else:
+                enforcement = "none(expected)"
+
+            log(
+                f"[ANTIGRAVITY] running model={model} mode={run_mode} "
+                f"enforcement={enforcement} "
+                f"conversation={'NEW' if not spec.resume else spec.resume[:8]} "
+                f"fork=ignored(no primitive) schema={'yes' if schema_path else 'no'}"
             )
-        except FileNotFoundError as e:
-            # Exec vanished between resolution and spawn, or the resolved
-            # shim (cmd/powershell) is missing.  Convert to RuntimeError
-            # (outside retryable_exceptions, pi.py precedent): FileNotFoundError
-            # is an OSError subclass and the runner would otherwise retry a
-            # broken config until the attempts run out.
-            raise RuntimeError(
-                f"agy executable '{exe}' could not be spawned "
-                f"(cli_path={spec.cli_path or harness_cfg.get('cli_path') or 'agy on PATH'!r}): {e}"
-            ) from e
-        except (PermissionError, OSError) as e:
-            # Surface spawn-time failures under the backend's retryable
-            # exception set so the runner retries instead of crashing.
-            raise OSError(f"failed to spawn agy executable: {e}") from e
 
-        acc = _AgyAccumulator()
-
-        async def _write_stdin() -> None:
-            """Write the single stdin event line and close the pipe (T2).
-
-            Runs CONCURRENTLY with the stdout/stderr readers in the gather
-            below: while the CLI reads a large prompt off stdin it also emits
-            startup output on stdout, so the readers must run at the same time
-            to avoid a pipe-buffer deadlock.  Closing stdin is what ends the
-            one-turn run.  If the CLI dies before reading, the write raises
-            BrokenPipeError — harmless, the run is already failing on the
-            exit-code path, so swallow it and let that path report.  (A fake
-            subprocess in tests may have no stdin pipe; getattr no-ops those.)
-            """
-            stdin = getattr(process, "stdin", None)
-            if stdin is None:
-                return
+            t0 = time.monotonic()
             try:
-                stdin.write(_user_event(spec.prompt))
-                await stdin.drain()
-                stdin.close()
-            except (BrokenPipeError, ConnectionResetError, OSError) as e:
-                log(f"[ANTIGRAVITY] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
+                process = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    # There is no -C flag: the subprocess cwd is the ONLY
+                    # workspace lever (T12).
+                    cwd=spec.cwd,
+                    # Own the process group so _kill_tree can reach the whole
+                    # tree on the hard-kill path (T8).
+                    start_new_session=(os.name != "nt"),
+                    # StreamReader limit threads to BOTH stdout and stderr pipes
+                    # (pi #251 lesson): a single JSON event larger than the limit
+                    # makes readline() raise ValueError, which is not a retryable
+                    # exception and would crash the poller.  Raise it past
+                    # _MAX_STREAM_BYTES so any line the byte budget allows is
+                    # readable; the residual case is caught in read_stdout below.
+                    # T13: the CLI bounds tool output itself (largest observed
+                    # line ~10.6 KB), so this is headroom, not a tight bound.
+                    limit=_MAX_STREAM_BYTES + 1,
+                )
+            except FileNotFoundError as e:
+                # Exec vanished between resolution and spawn, or the resolved
+                # shim (cmd/powershell) is missing.  Convert to RuntimeError
+                # (outside retryable_exceptions, pi.py precedent): FileNotFoundError
+                # is an OSError subclass and the runner would otherwise retry a
+                # broken config until the attempts run out.
+                raise RuntimeError(
+                    f"agy executable '{exe}' could not be spawned "
+                    f"(cli_path={spec.cli_path or harness_cfg.get('cli_path') or 'agy on PATH'!r}): {e}"
+                ) from e
+            except (PermissionError, OSError) as e:
+                # Surface spawn-time failures under the backend's retryable
+                # exception set so the runner retries instead of crashing.
+                raise OSError(f"failed to spawn agy executable: {e}") from e
 
-        async def read_stderr() -> bytes:
-            """Collect stderr, keeping a bounded TAIL (_STDERR_TAIL_BYTES).
+            acc = _AgyAccumulator()
 
-            The tail is what a nonzero exit gets logged with.  Lines matching
-            the headless soft-deny notice (spike P3b) are surfaced as soon as
-            they are seen — at info level on a read-only run (a denied
-            write/command there is the enforcement WORKING, §4.4) and at
-            [WARN] elsewhere (during a read_write run a soft-deny means the
-            skip flag is not in effect — the Phase 1 reading).
-            """
-            if not process.stderr:
-                return b""
-            chunks: list[bytes] = []
-            tail_bytes = 0
-            total_bytes = 0
-            while True:
-                chunk = await process.stderr.read(64 * 1024)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > _MAX_STREAM_BYTES:
-                    log(f"[ANTIGRAVITY] stderr exceeded {_MAX_STREAM_BYTES} bytes — draining remainder")
-                    while True:
-                        leftover = await process.stderr.read(64 * 1024)
-                        if not leftover:
-                            break
-                    break
-                chunks.append(chunk)
-                tail_bytes += len(chunk)
-                while chunks and tail_bytes > _STDERR_TAIL_BYTES + 64 * 1024:
-                    tail_bytes -= len(chunks.pop(0))
-                for raw_line in chunk.split(b"\n"):
-                    lowered = raw_line.lower()
-                    if any(marker.encode() in lowered for marker in _SOFT_DENY_MARKERS):
-                        text = raw_line.decode("utf-8", errors="replace").strip()[:200]
-                        if read_only:
-                            # Expected: the staged deny rules biting (a denied
-                            # write/command).  Not a misconfiguration.
-                            log(f"[ANTIGRAVITY] soft-denied (expected, read-only): {text}")
-                        else:
-                            log(f"[WARN][ANTIGRAVITY] soft-denied: {text}")
-            return b"".join(chunks)[-(_STDERR_TAIL_BYTES):]
+            async def _write_stdin() -> None:
+                """Write the single stdin event line and close the pipe (T2).
 
-        async def read_stdout_jsonl() -> None:
-            """Read stdout line-by-line, parse JSON events, fire callbacks.
+                Runs CONCURRENTLY with the stdout/stderr readers in the gather
+                below: while the CLI reads a large prompt off stdin it also emits
+                startup output on stdout, so the readers must run at the same time
+                to avoid a pipe-buffer deadlock.  Closing stdin is what ends the
+                one-turn run.  If the CLI dies before reading, the write raises
+                BrokenPipeError — harmless, the run is already failing on the
+                exit-code path, so swallow it and let that path report.  (A fake
+                subprocess in tests may have no stdin pipe; getattr no-ops those.)
+                """
+                stdin = getattr(process, "stdin", None)
+                if stdin is None:
+                    return
+                try:
+                    stdin.write(_user_event(spec.prompt))
+                    await stdin.drain()
+                    stdin.close()
+                except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                    log(f"[ANTIGRAVITY] could not write prompt to stdin: {e} — continuing (the run will report the exit code)")
 
-            Bounded by _MAX_STREAM_BYTES; on a single line over the
-            StreamReader limit, readline() raises ValueError: flag the run
-            (error_flag) and DRAIN the pipe (discarding data) so the child
-            does not block — the run surfaces as subtype='error', never a
-            poller crash (pi #251 path).
-            """
-            if process.stdout:
-                stats = StreamStats()
+            async def read_stderr() -> bytes:
+                """Collect stderr, keeping a bounded TAIL (_STDERR_TAIL_BYTES).
+
+                The tail is what a nonzero exit gets logged with.  Lines matching
+                the headless soft-deny notice (spike P3b) are surfaced as soon as
+                they are seen — at info level on a read-only run (a denied
+                write/command there is the enforcement WORKING, §4.4) and at
+                [WARN] elsewhere (during a read_write run a soft-deny means the
+                skip flag is not in effect — the Phase 1 reading).
+                """
+                if not process.stderr:
+                    return b""
+                chunks: list[bytes] = []
+                tail_bytes = 0
+                total_bytes = 0
                 while True:
-                    try:
-                        raw = await process.stdout.readline()
-                    except ValueError:
-                        log(
-                            f"[ANTIGRAVITY] single JSON line exceeded the StreamReader limit "
-                            f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
-                        )
-                        acc.error_flag = True
-                        # read() not readline(): a pathological child may
-                        # write non-newline data, which would block readline.
+                    chunk = await process.stderr.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_STREAM_BYTES:
+                        log(f"[ANTIGRAVITY] stderr exceeded {_MAX_STREAM_BYTES} bytes — draining remainder")
                         while True:
-                            leftover = await process.stdout.read(64 * 1024)
+                            leftover = await process.stderr.read(64 * 1024)
                             if not leftover:
                                 break
                         break
-                    if not raw:
-                        break
-                    if stats.total_bytes + len(raw) > _MAX_STREAM_BYTES:
+                    chunks.append(chunk)
+                    tail_bytes += len(chunk)
+                    while chunks and tail_bytes > _STDERR_TAIL_BYTES + 64 * 1024:
+                        tail_bytes -= len(chunks.pop(0))
+                    for raw_line in chunk.split(b"\n"):
+                        lowered = raw_line.lower()
+                        if any(marker.encode() in lowered for marker in _SOFT_DENY_MARKERS):
+                            text = raw_line.decode("utf-8", errors="replace").strip()[:200]
+                            if read_only:
+                                # Expected: the staged deny rules biting (a denied
+                                # write/command).  Not a misconfiguration.
+                                log(f"[ANTIGRAVITY] soft-denied (expected, read-only): {text}")
+                            else:
+                                log(f"[WARN][ANTIGRAVITY] soft-denied: {text}")
+                return b"".join(chunks)[-(_STDERR_TAIL_BYTES):]
+
+            async def read_stdout_jsonl() -> None:
+                """Read stdout line-by-line, parse JSON events, fire callbacks.
+
+                Bounded by _MAX_STREAM_BYTES; on a single line over the
+                StreamReader limit, readline() raises ValueError: flag the run
+                (error_flag) and DRAIN the pipe (discarding data) so the child
+                does not block — the run surfaces as subtype='error', never a
+                poller crash (pi #251 path).
+                """
+                if process.stdout:
+                    stats = StreamStats()
+                    while True:
+                        try:
+                            raw = await process.stdout.readline()
+                        except ValueError:
+                            log(
+                                f"[ANTIGRAVITY] single JSON line exceeded the StreamReader limit "
+                                f"({_MAX_STREAM_BYTES + 1} bytes) — truncating stream ({stats.summary()})"
+                            )
+                            acc.error_flag = True
+                            # read() not readline(): a pathological child may
+                            # write non-newline data, which would block readline.
+                            while True:
+                                leftover = await process.stdout.read(64 * 1024)
+                                if not leftover:
+                                    break
+                            break
+                        if not raw:
+                            break
+                        if stats.total_bytes + len(raw) > _MAX_STREAM_BYTES:
+                            text = raw.decode("utf-8", errors="replace")
+                            stats.record(len(raw), text)
+                            log(
+                                f"[ANTIGRAVITY] stdout exceeded {_MAX_STREAM_BYTES} bytes — "
+                                f"truncating stream ({stats.summary()})"
+                            )
+                            acc.error_flag = True
+                            while True:
+                                leftover = await process.stdout.read(64 * 1024)
+                                if not leftover:
+                                    break
+                            break
                         text = raw.decode("utf-8", errors="replace")
                         stats.record(len(raw), text)
-                        log(
-                            f"[ANTIGRAVITY] stdout exceeded {_MAX_STREAM_BYTES} bytes — "
-                            f"truncating stream ({stats.summary()})"
-                        )
-                        acc.error_flag = True
-                        while True:
-                            leftover = await process.stdout.read(64 * 1024)
-                            if not leftover:
-                                break
-                        break
-                    text = raw.decode("utf-8", errors="replace")
-                    stats.record(len(raw), text)
-                    _parse_line(text, acc=acc, callback=spec.progress_callback)
-                _dbg.debug(
-                    "[ANTIGRAVITY] stdout complete bytes=%d (%s)",
-                    stats.total_bytes,
-                    stats.summary(),
+                        _parse_line(text, acc=acc, callback=spec.progress_callback)
+                    _dbg.debug(
+                        "[ANTIGRAVITY] stdout complete bytes=%d (%s)",
+                        stats.total_bytes,
+                        stats.summary(),
+                    )
+
+            # gather runs the stdin writer and both stream readers together, plus
+            # process.wait() so the returncode is reaped when the streams close.
+            stderr_tail = b""
+            killed = False
+            try:
+                _gather_results = await asyncio.wait_for(
+                    asyncio.gather(
+                        _write_stdin(),
+                        read_stdout_jsonl(),
+                        read_stderr(),
+                        process.wait(),
+                        return_exceptions=False,
+                    ),
+                    timeout=spec.timeout + _HARD_TIMEOUT_SLACK,
+                )
+                # Index 2 is read_stderr()'s tail (the others return None/returncode).
+                stderr_tail = _gather_results[2] if len(_gather_results) > 2 else b""
+            except asyncio.CancelledError:
+                # The runner wraps backend.run() in its OWN wait_for(spec.timeout),
+                # which fires _HARD_TIMEOUT_SLACK seconds BEFORE our backstop and
+                # *cancels* this coroutine mid-gather — our TimeoutError branch
+                # below would then never run and the agy process tree would be
+                # orphaned on every cancel/retry (the exact #327 gap).  Kill the
+                # tree before propagating the cancellation.
+                _kill_tree(process)
+                log("[ANTIGRAVITY] run cancelled — killed process tree")
+                raise
+            except asyncio.TimeoutError:
+                # The CLI ignored its own --print-timeout and is wedged past the
+                # backstop.  Kill the whole tree (a plain process.kill() would
+                # orphan agy's children / only hit the cmd shim on Windows).
+                killed = True
+                _kill_tree(process)
+                log(
+                    f"[ANTIGRAVITY] hard timeout after {spec.timeout + _HARD_TIMEOUT_SLACK}s "
+                    "— killed process tree (the CLI's own --print-timeout did not fire)"
                 )
 
-        # gather runs the stdin writer and both stream readers together, plus
-        # process.wait() so the returncode is reaped when the streams close.
-        stderr_tail = b""
-        killed = False
-        try:
-            _gather_results = await asyncio.wait_for(
-                asyncio.gather(
-                    _write_stdin(),
-                    read_stdout_jsonl(),
-                    read_stderr(),
-                    process.wait(),
-                    return_exceptions=False,
-                ),
-                timeout=spec.timeout + _HARD_TIMEOUT_SLACK,
-            )
-            # Index 2 is read_stderr()'s tail (the others return None/returncode).
-            stderr_tail = _gather_results[2] if len(_gather_results) > 2 else b""
-        except asyncio.CancelledError:
-            # The runner wraps backend.run() in its OWN wait_for(spec.timeout),
-            # which fires _HARD_TIMEOUT_SLACK seconds BEFORE our backstop and
-            # *cancels* this coroutine mid-gather — our TimeoutError branch
-            # below would then never run and the agy process tree would be
-            # orphaned on every cancel/retry (the exact #327 gap).  Kill the
-            # tree before propagating the cancellation.
-            _kill_tree(process)
-            log("[ANTIGRAVITY] run cancelled — killed process tree")
-            raise
-        except asyncio.TimeoutError:
-            # The CLI ignored its own --print-timeout and is wedged past the
-            # backstop.  Kill the whole tree (a plain process.kill() would
-            # orphan agy's children / only hit the cmd shim on Windows).
-            killed = True
-            _kill_tree(process)
-            log(
-                f"[ANTIGRAVITY] hard timeout after {spec.timeout + _HARD_TIMEOUT_SLACK}s "
-                "— killed process tree (the CLI's own --print-timeout did not fire)"
-            )
+            # Redact the RESOLVED GEMINI_API_KEY — whichever source won the
+            # precedence merge above (os.environ / named field / profile env /
+            # env_overrides), not just the profile field — from the stderr tail
+            # once, here.  The tail feeds BOTH the failure log below AND the
+            # stderr_tail _finalize turns into RunResult.text on the config_error
+            # path, which is posted to a public GitHub FAILED comment;
+            # mask_sensitive() has no Gemini-style pattern, so nothing downstream
+            # would catch it.
+            resolved_api_key = str(env.get("GEMINI_API_KEY") or "")
+            if resolved_api_key:
+                stderr_tail = stderr_tail.replace(
+                    resolved_api_key.encode("utf-8", "replace"), b"***"
+                )
 
-        # Redact the RESOLVED GEMINI_API_KEY — whichever source won the
-        # precedence merge above (os.environ / named field / profile env /
-        # env_overrides), not just the profile field — from the stderr tail
-        # once, here.  The tail feeds BOTH the failure log below AND the
-        # stderr_tail _finalize turns into RunResult.text on the config_error
-        # path, which is posted to a public GitHub FAILED comment;
-        # mask_sensitive() has no Gemini-style pattern, so nothing downstream
-        # would catch it.
-        resolved_api_key = str(env.get("GEMINI_API_KEY") or "")
-        if resolved_api_key:
-            stderr_tail = stderr_tail.replace(
-                resolved_api_key.encode("utf-8", "replace"), b"***"
-            )
+            # Reap the process so `returncode` is set.  On the timeout path the
+            # tree-kill just finished it; on the happy path wait() already
+            # completed inside the gather and this is a no-op (and on the Windows
+            # proactor loop an explicit wait() here is what makes returncode
+            # reliable — same lesson as pi).
+            returncode = await process.wait()
+            duration = time.monotonic() - t0
 
-        # Reap the process so `returncode` is set.  On the timeout path the
-        # tree-kill just finished it; on the happy path wait() already
-        # completed inside the gather and this is a no-op (and on the Windows
-        # proactor loop an explicit wait() here is what makes returncode
-        # reliable — same lesson as pi).
-        returncode = await process.wait()
-        duration = time.monotonic() - t0
+            if returncode != 0:
+                log(f"[ANTIGRAVITY] exit={returncode}")
+                # The NDJSON stream carries no diagnostic for startup crashes —
+                # the real error text is on stderr.  Log the tail (already
+                # key-redacted above, regardless of which source set the key).
+                stderr_text = stderr_tail.decode("utf-8", errors="replace").strip()
+                if stderr_text:
+                    log(f"[ANTIGRAVITY] stderr (exit={returncode}): {stderr_text[:2000]}")
+            if returncode != 0 and not acc.saw_result:
+                log(f"[ANTIGRAVITY] stream did not reach result (exit={returncode})")
 
-        if returncode != 0:
-            log(f"[ANTIGRAVITY] exit={returncode}")
-            # The NDJSON stream carries no diagnostic for startup crashes —
-            # the real error text is on stderr.  Log the tail (already
-            # key-redacted above, regardless of which source set the key).
-            stderr_text = stderr_tail.decode("utf-8", errors="replace").strip()
-            if stderr_text:
-                log(f"[ANTIGRAVITY] stderr (exit={returncode}): {stderr_text[:2000]}")
-        if returncode != 0 and not acc.saw_result:
-            log(f"[ANTIGRAVITY] stream did not reach result (exit={returncode})")
+            # cwd sanity check (T12): the subprocess cwd is the only workspace
+            # lever; warn loudly when the CLI disagrees about where it worked.
+            if acc.init_cwd:
+                try:
+                    if os.path.realpath(acc.init_cwd) != os.path.realpath(spec.cwd):
+                        log(
+                            f"[WARN][ANTIGRAVITY] init.cwd {acc.init_cwd!r} does not "
+                            f"resolve to spec.cwd {spec.cwd!r} — the run worked in an "
+                            f"unexpected directory"
+                        )
+                except OSError:
+                    pass
 
-        # cwd sanity check (T12): the subprocess cwd is the only workspace
-        # lever; warn loudly when the CLI disagrees about where it worked.
-        if acc.init_cwd:
-            try:
-                if os.path.realpath(acc.init_cwd) != os.path.realpath(spec.cwd):
-                    log(
-                        f"[WARN][ANTIGRAVITY] init.cwd {acc.init_cwd!r} does not "
-                        f"resolve to spec.cwd {spec.cwd!r} — the run worked in an "
-                        f"unexpected directory"
-                    )
-            except OSError:
-                pass
-
-        # Phase 4 §4.4 enforcement self-check: init.permission_mode is the
-        # CLI's own attestation of what it let the run do.  A read-only phase
-        # that reports a non-read-only posture means the staged --settings
-        # deny rules were NOT honored — and a plan run that silently has
-        # write access is worse than a failed plan run, so this fails hard.
-        # Deviation from the plan's letter ("set error_flag" only), documented
-        # deliberately: with error_flag alone the run still RETURNS, and the
-        # planner/reviewer never inspect the subtype (agy_plan_waiting_status
-        # transition proves it), so a silently-degraded plan would park the
-        # task in `waiting` as if the run were legitimate — the opposite of
-        # §4.6's mandated mismatch→failed outcome.  Raising routes through
-        # the handler's exception boundary → FAILED.  error_flag is still set
-        # for any path that swallows the raise, and the raise happens after
-        # the process is reaped + the staged dir is reclaimed by the caller's
-        # finally.  read_write posture drift gets a WARN, never a failure.
-        # Fail CLOSED on a missing attestation too (review round-2 MEDIUM):
-        # init_seen marks "the CLI got far enough to attest", so an init
-        # without permission_mode is a CLI ignoring the staged --settings AND
-        # hiding its posture — the same silent-write-access case, not a
-        # pre-init death (init_seen False: nothing attested anything; the
-        # stream's own error/killed mapping decides).  The posture error also
-        # supersedes subtype="killed" by design: a misattested read-only run
-        # that then got hard-timeout-killed must not slip through on the
-        # retryable killed path.  Error details carry only mode/expected/
-        # actual — the staged temp file is already deleted by the finally and
-        # this message reaches the public FAILED comment via the planner.
-        expected_posture = _expected_permission_mode(spec.mode, harness_cfg)
-        if read_only and acc.init_seen and acc.init_permission_mode is None:
-            acc.error_flag = True
-            detail = (
-                "read-only phase: CLI did not attest permission_mode under "
-                f"staged --settings (mode={spec.mode!r}, expected "
-                f"{expected_posture!r}, actual <missing>)"
-            )
-            log(f"[ERROR][ANTIGRAVITY] {detail}")
-            raise RuntimeError(f"[ANTIGRAVITY] {detail}")
-        if (
-            expected_posture is not None
-            and acc.init_permission_mode is not None
-            and acc.init_permission_mode != expected_posture
-        ):
-            if read_only:
+            # Phase 4 §4.4 enforcement self-check: init.permission_mode is the
+            # CLI's own attestation of what it let the run do.  A read-only phase
+            # that reports a non-read-only posture means the staged --settings
+            # deny rules were NOT honored — and a plan run that silently has
+            # write access is worse than a failed plan run, so this fails hard.
+            # Deviation from the plan's letter ("set error_flag" only), documented
+            # deliberately: with error_flag alone the run still RETURNS, and the
+            # planner/reviewer never inspect the subtype (agy_plan_waiting_status
+            # transition proves it), so a silently-degraded plan would park the
+            # task in `waiting` as if the run were legitimate — the opposite of
+            # §4.6's mandated mismatch→failed outcome.  Raising routes through
+            # the handler's exception boundary → FAILED.  error_flag is still set
+            # for any path that swallows the raise, and the raise happens after
+            # the process is reaped + the staged dir is reclaimed by the caller's
+            # finally.  read_write posture drift gets a WARN, never a failure.
+            # Fail CLOSED on a missing attestation too (review round-2 MEDIUM):
+            # init_seen marks "the CLI got far enough to attest", so an init
+            # without permission_mode is a CLI ignoring the staged --settings AND
+            # hiding its posture — the same silent-write-access case, not a
+            # pre-init death (init_seen False: nothing attested anything; the
+            # stream's own error/killed mapping decides).  The posture error also
+            # supersedes subtype="killed" by design: a misattested read-only run
+            # that then got hard-timeout-killed must not slip through on the
+            # retryable killed path.  Error details carry only mode/expected/
+            # actual — the staged temp file is already deleted by the finally and
+            # this message reaches the public FAILED comment via the planner.
+            expected_posture = _expected_permission_mode(spec.mode, harness_cfg)
+            if read_only and acc.init_seen and acc.init_permission_mode is None:
                 acc.error_flag = True
                 detail = (
-                    f"read-only not in effect: init.permission_mode="
-                    f"{acc.init_permission_mode!r}, expected {expected_posture!r} "
-                    f"(mode={spec.mode!r}) — the per-run --settings deny rules "
-                    f"were not honored"
+                    "read-only phase: CLI did not attest permission_mode under "
+                    f"staged --settings (mode={spec.mode!r}, expected "
+                    f"{expected_posture!r}, actual <missing>)"
                 )
                 log(f"[ERROR][ANTIGRAVITY] {detail}")
                 raise RuntimeError(f"[ANTIGRAVITY] {detail}")
-            log(
-                f"[WARN][ANTIGRAVITY] init.permission_mode={acc.init_permission_mode!r} "
-                f"but {expected_posture!r} expected — the skip flag may not be in effect"
-            )
+            if (
+                expected_posture is not None
+                and acc.init_permission_mode is not None
+                and acc.init_permission_mode != expected_posture
+            ):
+                if read_only:
+                    acc.error_flag = True
+                    detail = (
+                        f"read-only not in effect: init.permission_mode="
+                        f"{acc.init_permission_mode!r}, expected {expected_posture!r} "
+                        f"(mode={spec.mode!r}) — the per-run --settings deny rules "
+                        f"were not honored"
+                    )
+                    log(f"[ERROR][ANTIGRAVITY] {detail}")
+                    raise RuntimeError(f"[ANTIGRAVITY] {detail}")
+                log(
+                    f"[WARN][ANTIGRAVITY] init.permission_mode={acc.init_permission_mode!r} "
+                    f"but {expected_posture!r} expected — the skip flag may not be in effect"
+                )
 
-        return _finalize(
-            acc, returncode, killed=killed, duration_seconds=duration, stderr_tail=stderr_tail
-        )
+            return _finalize(
+                acc, returncode, killed=killed, duration_seconds=duration, stderr_tail=stderr_tail
+            )
+        finally:
+            _release_antigravity_mcp_lease(mcp_lease_id)
