@@ -1032,8 +1032,9 @@ def test_permissions_plan_and_read_only_share_the_read_only_profile():
     for mode in ("plan", "read_only"):
         perm = agy_mod._permissions_for_mode(mode, "/w/")
         deny = perm["deny"]
-        # Every mutating tool denied against the worktree (prefix target).
+        # Every mutating tool denied globally (*) and against the worktree.
         for tool in agy_mod._MUTATING_TOOL_RULES:
+            assert f"{tool}(*)" in deny
             assert f"{tool}(/w/)" in deny
         assert "write_file(/w/.git/)" in deny
         assert "command(*)" in deny
@@ -1060,6 +1061,8 @@ def test_permissions_read_write_is_belt_and_braces_only():
         perm = agy_mod._permissions_for_mode(mode, "/w/")
         assert perm["deny"] == ["write_file(/w/.git/)",
                                 *agy_mod._NEVER_ALLOWED_TOOL_RULES]
+        for tool in agy_mod._MUTATING_TOOL_RULES:
+            assert f"{tool}(*)" not in perm["deny"]
         assert perm["allow"] == []
 
 

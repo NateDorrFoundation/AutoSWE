@@ -762,6 +762,10 @@ _NEVER_ALLOWED_TOOL_RULES = (
 #   write_file(<dir>/) …   directory-prefix target, TRAILING SLASH REQUIRED
 #                          → §0.3 P2 (glob ``<repo>/*`` did not match; slash-
 #                          less prefix matched only the bare path)
+#   write_file(*) …        global wildcard target for read-only modes
+#                          (docs/antigravity/permissions.md: ``*`` matches
+#                          all files on the system, blocking writes outside
+#                          the worktree as well as inside it)
 #   command(*)             wildcard target → §0.3 P2 (``command(ls)`` denied)
 #   ask_question (et al.)  BARE name, no target → §0.3 T10 (deniable via
 #                          permissions.deny; headless never pauses anyway)
@@ -1077,7 +1081,8 @@ def _permissions_for_mode(mode: str, cwd_prefix: str) -> dict:
 
     | mode | deny | allow |
     |---|---|---|
-    | ``plan`` / ``read_only`` | every mutating tool against the worktree,
+    | ``plan`` / ``read_only`` | every mutating tool against ``*`` (global
+    |   wildcard; ``docs/antigravity/permissions.md``) and the worktree,
     |   ``write_file(<cwd>/.git/)``, ``command(*)``, the three ``ask_*`` |
     |   reads against the worktree, ``mcp(autoswe_comment/*)`` (+ review's
     |   ``mcp(autoswe_inline_comment/*)``) |
@@ -1091,6 +1096,10 @@ def _permissions_for_mode(mode: str, cwd_prefix: str) -> dict:
     read_only = mode in _READ_ONLY_MODES
     deny: list[str] = []
     if read_only:
+        # Global wildcard rules block writes outside the worktree as well
+        # (docs/antigravity/permissions.md); worktree-prefix entries stay as
+        # belt-and-braces and for backward compatibility.
+        deny.extend(f"{tool}(*)" for tool in _MUTATING_TOOL_RULES)
         deny.extend(f"{tool}({cwd_prefix})" for tool in _MUTATING_TOOL_RULES)
         # Explicit .git entry mirrors the §4.3 table: prefix semantics make it
         # redundant with <cwd>/, but it stays a rule in its own right so a
