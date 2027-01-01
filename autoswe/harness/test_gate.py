@@ -27,31 +27,25 @@ Outcomes:
             only; an infrastructure problem must not block the pipeline
             (same spirit as the ``PR_REQUIRE_CI`` "no CI → pass" rule)
 
-Command resolution (first match wins):
+Command resolution (explicit opt-in only):
 
 1. ``repo_cfg["test_command"]`` or ``cfg["TEST_COMMAND"]`` — an explicit shell
    command, run in the worktree root
-2. Python detection: a pytest signal in the worktree (``conftest.py``,
-   ``pytest.ini``, ``pyproject.toml`` with ``[tool.pytest]``, ``setup.cfg``
-   with ``[tool:pytest]``, ``tox.ini`` with ``[pytest]``, a
-   ``requirements*.txt`` pinning pytest, a ``tests/`` or ``test/`` directory
-   containing ``.py`` files, or a top-level ``test_*.py`` file) →
-   ``<python> -m pytest -q``
-3. nothing → skip
+2. nothing → skip (AutoSWE never auto-invokes its own ``sys.executable -m pytest``
+   against a target repository; by default, testing is handled by remote CI/CD
+   via ``CI_WATCH`` and ``PR_REQUIRE_CI``)
 
 Configuration:
 
-* ``TEST_GATE`` (env, default ``true``) / ``repo_cfg["test_gate"]`` — enable/disable
+* ``TEST_GATE`` (env, default ``false``) / ``repo_cfg["test_gate"]`` — enable/disable
 * ``TEST_GATE_TIMEOUT`` (env, default ``600`` s) / ``repo_cfg["test_gate_timeout"]``
 """
 from __future__ import annotations
 
 import os
 import re
-import shlex
 import signal
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,11 +95,15 @@ class GateResult:
 
 
 def gate_enabled(cfg: dict | None, repo_cfg: dict | None) -> bool:
-    """Resolve the gate switch: per-repo override (lowercase key) beats cfg."""
+    """Resolve the gate switch: per-repo override (lowercase key) beats cfg.
+
+    Defaults to ``False`` (opt-in): by default AutoSWE relies on remote CI/CD
+    (``CI_WATCH`` + ``PR_REQUIRE_CI``) rather than running a local test gate.
+    """
     override = (repo_cfg or {}).get("test_gate")
     if override is not None:
         return bool(override)
-    return bool((cfg or {}).get("TEST_GATE", True))
+    return bool((cfg or {}).get("TEST_GATE", False))
 
 
 def _gate_timeout(cfg: dict | None, repo_cfg: dict | None) -> int:
@@ -165,8 +163,11 @@ def detect_python_suite(wt: Path) -> bool:
 def resolve_test_command(wt: Path, cfg: dict | None, repo_cfg: dict | None) -> tuple[str, str]:
     """Return ``(command, source)`` for the gate.
 
-    *source* is one of ``"repo_cfg"``, ``"cfg"``, ``"python-detect"``,
-    ``"none"`` (with an empty command).
+    *source* is one of ``"repo_cfg"``, ``"cfg"``, or ``"none"`` (with an empty
+    command). AutoSWE intentionally does NOT auto-invoke its own
+    ``sys.executable -m pytest`` against target repositories (wrong virtualenv,
+    issue #372); repos that opt into a local gate must supply an explicit
+    ``test_command`` / ``TEST_COMMAND``.
     """
     repo_cmd = (repo_cfg or {}).get("test_command")
     if isinstance(repo_cmd, str) and repo_cmd.strip():
@@ -174,13 +175,6 @@ def resolve_test_command(wt: Path, cfg: dict | None, repo_cfg: dict | None) -> t
     global_cmd = (cfg or {}).get("TEST_COMMAND")
     if isinstance(global_cmd, str) and global_cmd.strip():
         return global_cmd.strip(), "cfg"
-    if wt.is_dir() and detect_python_suite(wt):
-        quoted_exe = (
-            subprocess.list2cmdline([sys.executable])
-            if os.name == "nt"
-            else shlex.quote(sys.executable)
-        )
-        return f"{quoted_exe} -m pytest -q", "python-detect"
     return "", "none"
 
 

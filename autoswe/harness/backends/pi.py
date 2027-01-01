@@ -220,8 +220,14 @@ class _PiAccumulator:
     # carries a usage block.  message_update carries it on every delta (may be
     # zero until completion); agent_end / message_end carry the final value.
     cost_usd: float | None = None
-    # Error flag: set by extension_error events and isError tool results.
+    # Error flag: set by extension_error/error events or an unrecovered
+    # model/provider error in message_update/message_end/agent_end.
     has_error: bool = False
+    # Latest unrecovered model/backend error message (e.g. LiteLLM /
+    # Hosted_vllmException). Cleared if a subsequent assistant message_end
+    # completes cleanly without error; if still set at stream end, sinks
+    # the run to subtype="error" (ok=False) even on exit code 0.
+    error_message: str | None = None
     # Completion marker: set when agent_end is seen.  Used only for logging —
     # the subtype is derived from the exit code, not this flag.
     agent_end: bool = False
@@ -884,6 +890,23 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
                 # (mirrors codex, where reasoning deltas are progress-only).
                 if callback:
                     callback(f"💭 {delta[:120]}")
+            elif sub == "error":
+                # Provider/model stream error (e.g. LiteLLM / vLLM connection
+                # failure). Track it as an unrecovered error until a later
+                # clean assistant turn succeeds.
+                err_obj = ame.get("error")
+                if isinstance(err_obj, dict):
+                    err_detail = (
+                        err_obj.get("errorMessage")
+                        or err_obj.get("message")
+                        or str(err_obj)
+                    )
+                elif isinstance(err_obj, str) and err_obj.strip():
+                    err_detail = err_obj.strip()
+                else:
+                    err_detail = str(ame.get("reason") or "assistant stream error")
+                log(f"[PI] assistant stream error: {err_detail}")
+                acc.error_message = str(err_detail).strip()
 
     elif etype == "message_end":
         message = event.get("message")
@@ -891,16 +914,34 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
             # Authoritative text source (docs/pi/json.md).  Only the assistant
             # role's text feeds RunResult.text; toolResult/user are ignored.
             if message.get("role") == "assistant":
-                text = _assistant_text(message)
-                if text:
-                    acc.text = text
-                    # Release accumulated deltas now that authoritative text won.
-                    acc._delta_by_index.clear()
-                    acc._delta_chars = 0
-                    acc._delta_streamed.clear()
-                    acc._delta_fired_at.clear()
-                    if callback:
-                        callback(f"Agent: {text[:120]}")
+                stop_reason = message.get("stopReason")
+                err_msg = message.get("errorMessage")
+                has_msg_error = (
+                    stop_reason in ("error", "aborted")
+                    or (isinstance(err_msg, str) and bool(err_msg.strip()))
+                )
+                if has_msg_error:
+                    err_detail = (
+                        err_msg.strip()
+                        if isinstance(err_msg, str) and err_msg.strip()
+                        else f"stopReason={stop_reason}"
+                    )
+                    log(f"[PI] assistant message_end error: {err_detail}")
+                    acc.error_message = err_detail
+                else:
+                    # A clean assistant turn succeeded — clear any earlier
+                    # transient provider error that pi recovered from.
+                    acc.error_message = None
+                    text = _assistant_text(message)
+                    if text:
+                        acc.text = text
+                        # Release accumulated deltas now that authoritative text won.
+                        acc._delta_by_index.clear()
+                        acc._delta_chars = 0
+                        acc._delta_streamed.clear()
+                        acc._delta_fired_at.clear()
+                        if callback:
+                            callback(f"Agent: {text[:120]}")
             # The final message carries the authoritative cost.
             cost = _extract_cost(event)
             if cost is not None:
@@ -969,6 +1010,27 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
 
     elif etype == "agent_end":
         acc.agent_end = True
+        # Inspect the final assistant message in agent_end.messages: pi can
+        # exit 0 after a LiteLLM / vLLM backend failure where the final
+        # assistant message carries stopReason="error" / errorMessage.
+        messages = event.get("messages")
+        if isinstance(messages, list):
+            for msg in reversed(messages):
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    stop_reason = msg.get("stopReason")
+                    err_msg = msg.get("errorMessage")
+                    if stop_reason in ("error", "aborted") or (
+                        isinstance(err_msg, str) and err_msg.strip()
+                    ):
+                        err_detail = (
+                            err_msg.strip()
+                            if isinstance(err_msg, str) and err_msg.strip()
+                            else f"stopReason={stop_reason}"
+                        )
+                        log(f"[PI] agent_end final assistant error: {err_detail}")
+                        acc.error_message = err_detail
+                        acc.has_error = True
+                    break
         # agent_end carries the final cumulative cost across the whole run.
         cost = _extract_cost(event)
         if cost is not None:
@@ -978,6 +1040,8 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
         err = event.get("error", "unknown extension error")
         log(f"[PI] extension_error: {err}")
         acc.has_error = True
+        if not acc.error_message:
+            acc.error_message = str(err)
 
     elif etype == "error":
         # Generic error event (defensive; pi's documented stream has no such
@@ -985,6 +1049,8 @@ def _parse_line(line: str, acc: _PiAccumulator, callback) -> None:
         err = event.get("message", event.get("error", "unknown error"))
         log(f"[PI] error event: {err}")
         acc.has_error = True
+        if not acc.error_message:
+            acc.error_message = str(err)
 
     # tool_execution_update / turn_* / message_start / queue_update /
     # compaction_* are intentionally ignored (high-volume or no progress value).
@@ -1405,6 +1471,11 @@ class PiBackend:
             if stderr_text:
                 log(f"[WARN][PI] extension error on stderr (exit=0): {stderr_text[:2000]}")
 
+        # An unrecovered model/provider error (e.g. LiteLLM / vLLM connection
+        # failure on message_end) must sink the run even when pi exits 0.
+        if acc.error_message:
+            acc.has_error = True
+
         # Determine subtype from exit code and in-stream errors.
         # asyncio.subprocess uses negative values for signal-killed processes
         # (e.g. -9 = SIGKILL, -15 = SIGTERM).  Positive values are normal exit
@@ -1455,4 +1526,5 @@ class PiBackend:
             question_posted=acc.question_posted,
             plan_posted_body=acc.plan_posted_body,
             structured_output=None,
+            error_message=acc.error_message,
         )

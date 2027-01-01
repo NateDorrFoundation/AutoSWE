@@ -360,7 +360,7 @@ class TestRunResultShape:
             "text", "session_id", "subtype", "cost_usd", "duration_seconds",
             "ok", "plan_file_path", "plan_posted", "question_posted",
             "plan_posted_body", "plan_text",
-            "structured_output",
+            "structured_output", "error_message",
         }
         actual = {f.name for f in fields(RunResult)}
         assert actual == expected, f"RunResult fields drifted: {actual ^ expected}"
@@ -375,6 +375,7 @@ class TestRunResultShape:
         assert r.question_posted is False
         assert r.plan_posted_body is None
         assert r.structured_output is None
+        assert r.error_message is None
 
     def test_runresult_ok_resolved_from_subtype(self):
         """When ``ok`` is not set, it falls back to subtype == 'success'."""

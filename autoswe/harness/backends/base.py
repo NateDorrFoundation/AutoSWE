@@ -94,6 +94,10 @@ class RunResult:
     # ``error_max_structured_output_retries`` — handlers fall back to the
     # text-pattern path in those cases (graceful degrade, issue #159).
     structured_output: dict | None = None
+    # Backend/model error detail when the run ended with a provider or stream
+    # failure (e.g. LiteLLM / Hosted_vllmException in pi). Optional so
+    # callers and existing RunResult constructions remain backward-compatible.
+    error_message: str | None = None
 
     def __post_init__(self):
         """Resolve the normalized ``ok`` flag.

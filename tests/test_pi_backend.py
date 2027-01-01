@@ -1099,6 +1099,126 @@ def test_parse_error_event_sets_flag():
     assert acc.has_error is True
 
 
+def test_run_message_end_litellm_error_fails_even_on_exit_0():
+    """LiteLLM / Hosted_vllmException on message_end with exit 0 must fail the run."""
+    stream = _jsonl(
+        {"type": "session", "id": "pi-err", "version": 3},
+        {"type": "agent_start"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "Hosted_vllmException - Cannot connect to host linux-server2:8080",
+            },
+        },
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "stopReason": "error",
+                    "errorMessage": "Hosted_vllmException - Cannot connect to host linux-server2:8080",
+                }
+            ],
+        },
+    )
+    proc = _mock_process(stdout=stream, returncode=0)
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is False
+    assert result.subtype == "error"
+    assert "Hosted_vllmException" in (result.error_message or "")
+
+
+def test_run_partial_prose_then_backend_error_fails_on_exit_0():
+    """A resumed session that says 'Starting implementation' and then hits a
+    LiteLLM model-group failure must fail, not succeed with empty diff."""
+    stream = _jsonl(
+        {"type": "session", "id": "pi-err2", "version": 3},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Starting implementation..."}],
+                "stopReason": "stop",
+            },
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "LiteLLM model group failure",
+            },
+        },
+        {"type": "agent_end"},
+    )
+    proc = _mock_process(stdout=stream, returncode=0)
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is False
+    assert result.subtype == "error"
+    assert result.error_message == "LiteLLM model group failure"
+
+
+def test_run_transient_error_recovered_by_later_clean_turn_succeeds():
+    """If pi recovers from a transient provider error on a subsequent clean turn,
+    the run succeeds and error_message is cleared."""
+    stream = _jsonl(
+        {"type": "session", "id": "pi-rec", "version": 3},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "temporary 503",
+            },
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Recovered and finished."}],
+                "stopReason": "stop",
+            },
+        },
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Recovered and finished."}],
+                    "stopReason": "stop",
+                }
+            ],
+        },
+    )
+    proc = _mock_process(stdout=stream, returncode=0)
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            return await PiBackend().run(_spec())
+
+    result = asyncio.run(_run())
+    assert result.ok is True
+    assert result.subtype == "success"
+    assert result.error_message is None
+    assert result.text == "Recovered and finished."
+
+
 def test_parse_non_json_ignored():
     acc = _PiAccumulator()
     _parse_line("this is not json", acc, None)

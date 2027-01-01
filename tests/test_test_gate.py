@@ -32,9 +32,9 @@ PY = sys.executable
 # ---------------------------------------------------------------------------
 
 
-def test_gate_enabled_by_default():
-    assert gate_enabled({}, {}) is True
-    assert gate_enabled(None, None) is True
+def test_gate_disabled_by_default():
+    assert gate_enabled({}, {}) is False
+    assert gate_enabled(None, None) is False
 
 
 def test_gate_disabled_via_cfg():
@@ -124,11 +124,12 @@ def test_resolve_global_command_wins_over_detection(tmp_path):
     assert source == "cfg"
 
 
-def test_resolve_detection_when_no_explicit(tmp_path):
+def test_resolve_no_auto_detection_when_no_explicit(tmp_path):
+    """AutoSWE never auto-invokes its own sys.executable -m pytest (issue #372)."""
     (tmp_path / "conftest.py").write_text("", encoding="utf-8")
     cmd, source = resolve_test_command(tmp_path, {}, {})
-    assert cmd == f"{PY} -m pytest -q"
-    assert source == "python-detect"
+    assert cmd == ""
+    assert source == "none"
 
 
 def test_resolve_none_when_bare(tmp_path):
@@ -156,49 +157,49 @@ def test_gate_disabled_skips(tmp_path):
 
 
 def test_gate_no_command_skips(tmp_path):
-    r = run_test_gate(tmp_path, {}, {})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {})
     assert r.ok is True
     assert r.ran is False
     assert "no test suite" in r.reason
 
 
 def test_gate_explicit_green(tmp_path):
-    r = run_test_gate(tmp_path, {}, {"test_command": f"{PY} -c \"print('ok')\""})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -c \"print('ok')\""})
     assert r.ok is True
     assert r.ran is True
     assert "ok" in r.output
 
 
 def test_gate_explicit_red(tmp_path):
-    r = run_test_gate(tmp_path, {}, {"test_command": f"{PY} -c \"import sys; sys.exit(3)\""})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -c \"import sys; sys.exit(3)\""})
     assert r.ok is False
     assert r.ran is True
     assert "exit 3" in r.reason
     assert r.command is not None
 
 
-def test_gate_detection_red_suite(tmp_path):
-    """The exact Natedorr/testProject#20 shape: a test file the implementation
-    cannot satisfy makes the suite red regardless of what the fixer writes."""
+def test_gate_explicit_pytest_red_suite(tmp_path):
+    """When explicitly opted in with a pytest test_command, a failing suite
+    marks the gate red."""
     (tmp_path / "test_authoritative.py").write_text(
         "def test_half_ten_contract():\n    assert 5.0 == 6.0\n", encoding="utf-8",
     )
-    r = run_test_gate(tmp_path, {}, {})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -m pytest -q"})
     assert r.ok is False
     assert r.ran is True
     assert "exit 1" in r.reason
     assert "test_half_ten_contract" in r.output
 
 
-def test_gate_detection_green_suite(tmp_path):
+def test_gate_explicit_pytest_green_suite(tmp_path):
     (tmp_path / "test_pass.py").write_text("def test_pass(): assert True\n", encoding="utf-8")
-    r = run_test_gate(tmp_path, {}, {})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -m pytest -q"})
     assert r.ok is True
     assert r.ran is True
 
 
 def test_gate_missing_module_is_non_gating(tmp_path):
-    r = run_test_gate(tmp_path, {}, {"test_command": f"{PY} -m no_such_module_xyz -q"})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -m no_such_module_xyz -q"})
     assert r.ok is True
     assert r.ran is False
     assert "no_such_module_xyz" in r.reason
@@ -206,7 +207,7 @@ def test_gate_missing_module_is_non_gating(tmp_path):
 
 def test_gate_timeout_is_non_gating(tmp_path):
     r = run_test_gate(
-        tmp_path, {"TEST_GATE_TIMEOUT": 1},
+        tmp_path, {"TEST_GATE": True, "TEST_GATE_TIMEOUT": 1},
         {"test_command": f"{PY} -c \"import time; time.sleep(5)\""},
     )
     assert r.ok is True
@@ -214,18 +215,8 @@ def test_gate_timeout_is_non_gating(tmp_path):
     assert "timed out" in r.reason
 
 
-def test_resolve_quotes_python_executable_with_spaces(tmp_path, monkeypatch):
-    (tmp_path / "conftest.py").write_text("", encoding="utf-8")
-    exe_with_spaces = r"C:\Program Files\Python312\python.exe"
-    monkeypatch.setattr(sys, "executable", exe_with_spaces)
-    cmd, source = resolve_test_command(tmp_path, {}, {})
-    assert source == "python-detect"
-    assert f'"{exe_with_spaces}"' in cmd or f"'{exe_with_spaces}'" in cmd
-    assert cmd.endswith(" -m pytest -q")
-
-
 def test_gate_exit_5_fails_for_non_pytest_command(tmp_path):
-    r = run_test_gate(tmp_path, {}, {"test_command": f'{PY} -c "import sys; sys.exit(5)"'})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f'{PY} -c "import sys; sys.exit(5)"'})
     assert r.ok is False
     assert r.ran is True
     assert "exit 5" in r.reason
@@ -234,7 +225,7 @@ def test_gate_exit_5_fails_for_non_pytest_command(tmp_path):
 def test_gate_exit_5_passes_for_pytest_command(tmp_path):
     # Empty directory with conftest.py -> pytest collects 0 tests and exits 5.
     (tmp_path / "conftest.py").write_text("", encoding="utf-8")
-    r = run_test_gate(tmp_path, {}, {})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -m pytest -q"})
     assert r.ok is True
     assert r.ran is False
     assert "exit 5" in r.reason
@@ -242,7 +233,7 @@ def test_gate_exit_5_passes_for_pytest_command(tmp_path):
 
 def test_gate_module_not_found_error_fails_gate(tmp_path):
     r = run_test_gate(
-        tmp_path, {},
+        tmp_path, {"TEST_GATE": True},
         {"test_command": f'{PY} -c "import broken_dep_xyz_123"'},
     )
     assert r.ok is False
@@ -262,7 +253,7 @@ def test_gate_timeout_invokes_kill_process_tree(tmp_path, monkeypatch):
 
     monkeypatch.setattr(test_gate_mod, "_kill_process_tree", _spy)
     r = run_test_gate(
-        tmp_path, {"TEST_GATE_TIMEOUT": 1},
+        tmp_path, {"TEST_GATE": True, "TEST_GATE_TIMEOUT": 1},
         {"test_command": f'{PY} -c "import time; time.sleep(5)"'},
     )
     assert r.ok is True
@@ -272,7 +263,7 @@ def test_gate_timeout_invokes_kill_process_tree(tmp_path, monkeypatch):
 
 
 def test_gate_output_tail_truncated(tmp_path):
-    r = run_test_gate(tmp_path, {}, {"test_command": f"{PY} -c \"print('x'*10000)\""})
+    r = run_test_gate(tmp_path, {"TEST_GATE": True}, {"test_command": f"{PY} -c \"print('x'*10000)\""})
     assert r.ok is True
     assert len(r.output) < 3500  # capped by _OUTPUT_TAIL_CHARS + marker
     assert r.output.startswith("…")

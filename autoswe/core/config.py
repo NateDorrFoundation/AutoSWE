@@ -175,7 +175,7 @@ _BOOL_CONFIG_DEFAULTS: dict[str, str] = {
     "PR_REQUIRE_SYNC": "true",
     "PR_REQUIRE_CI": "true",
     "AUTO_PURGE_BRANCHES": "false",
-    "TEST_GATE": "true",
+    "TEST_GATE": "false",
     "LINK_COMMIT_TRAILER": "true",
     "AUTO_CLOSE_ON_MERGE": "true",
     "CI_WATCH": "true",
