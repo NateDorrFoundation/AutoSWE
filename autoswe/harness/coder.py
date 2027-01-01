@@ -356,8 +356,13 @@ def _run_fix_session(
                 rescue = None
             if rescue is not None:
                 return rescue
+        err_detail = (
+            f" ({run_result.error_message})"
+            if getattr(run_result, "error_message", None)
+            else ""
+        )
         return HandlerResult(
-            f"FAILED: agent ended with subtype={run_result.subtype}",
+            f"FAILED: agent ended with subtype={run_result.subtype}{err_detail}",
             cost_usd=run_result.cost_usd,
             duration_seconds=run_result.duration_seconds,
             session_id=run_result.session_id,
@@ -381,7 +386,7 @@ def run_fix(task: dict, guidance: str | None = None, repo_cfg: dict | None = Non
     question pauses via ``WAITING: questions`` like the planner does.
 
     Return format on success:
-      - "DONE: no changes detected"  (no staged changes)
+      - "WAITING: no changes detected"  (no staged changes — non-terminal, blocks /pr)
       - "DONE_SUMMARY\t<claude_summary_lines>\t<commit_sha>"  (committed changes)
 
     If *wt* is provided (pre-synced worktree path from the orchestrator),
@@ -684,9 +689,9 @@ def _finalize_fix(
                 )
             if not gate.ran:
                 log(f"[FIX] {task['id']} no changes, test gate skipped: {gate.reason}")
-        log(f"[FIX] {task['id']} NO CHANGES DETECTED — worktree unmodified by session")
+        log(f"[FIX] {task['id']} NO CHANGES DETECTED — worktree unmodified by session; parking in waiting")
         return HandlerResult(
-            "DONE: no changes detected",
+            "WAITING: no changes detected",
             cost_usd=run_result.cost_usd,
             duration_seconds=run_result.duration_seconds,
             session_id=session_id,

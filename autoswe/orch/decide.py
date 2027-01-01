@@ -404,6 +404,17 @@ def _handle_reply(
                 slug=task.slug,
                 triggering_comment_id=reply.id,
             )
+        if cmd_result[0] == "/pr" and task.status == "waiting":
+            log(
+                f"[DECIDE] {task.slug} /pr refused in waiting state "
+                "(no completed fix ready to ship)"
+            )
+            return Action(
+                kind="refused",
+                slug=task.slug,
+                triggering_comment_id=reply.id,
+                refused_command="/pr",
+            )
         reply_branch = cmd_result[2] if len(cmd_result) > 2 else None
         plan_branch = _effective_plan_branch(task, reply_branch, cmd_result[0])
         if cmd_result[0] == "/retry":

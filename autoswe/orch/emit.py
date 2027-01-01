@@ -805,6 +805,15 @@ def emit(
         effects.append(Effect(kind="patch_queue", queue_patch=queue_patch))
 
     elif new_status == "waiting":
+        if done.startswith("WAITING: no changes"):
+            body = (
+                f"⚠️ **No changes detected** — `{pending_command}` completed without "
+                "producing any diff, so this task was **not** marked fixed and `/pr` "
+                "remains blocked.\n\n"
+                "Reply with guidance, post `/fix` to try again, or post `/abort` to "
+                f"close out.{_format_metrics(result.cost_usd, result.duration_seconds, session_id)}{BOT_MARKER}"
+            )
+            effects.append(Effect(kind="post_comment", body=body))
         effects.append(Effect(kind="set_status", status="waiting"))
         effects.append(Effect(kind="patch_queue", queue_patch=queue_patch))
 

@@ -495,22 +495,131 @@ def test_finalize_fix_no_changes_red_suite_returns_tests_failed(tmp_path):
     mock_gate.assert_called_once()
 
 
-def test_finalize_fix_no_changes_green_suite_returns_no_changes_done(tmp_path):
-    """No changes + green gate: the fix completes as a no-op (E2E-05)."""
+def test_finalize_fix_no_changes_green_suite_returns_waiting(tmp_path):
+    """Empty diff + green unchanged-tree gate must NOT become terminal fixed.
+
+    Parks in non-terminal `waiting` so `/pr` stays blocked until the owner
+    decides how to proceed.
+    """
     task = make_task()
     gate = GateResult(ok=True, ran=True, reason="suite green", command="pytest")
     hr, mock_gate = _finalize_no_changes(task, tmp_path, gate)
-    assert hr.done_content == "DONE: no changes detected"
+    assert hr.done_content == "WAITING: no changes detected"
     mock_gate.assert_called_once()
 
 
-def test_finalize_fix_no_changes_skipped_gate_returns_no_changes_done(tmp_path):
-    """No changes + skipped (non-gating) gate: the fix completes as a no-op."""
+def test_finalize_fix_no_changes_skipped_gate_returns_waiting(tmp_path):
+    """Empty diff + skipped (non-gating) gate must also park in waiting, not fixed."""
     task = make_task()
-    gate = GateResult(ok=True, ran=False, reason="no test suite detected")
+    gate = GateResult(ok=True, ran=False, reason="gate disabled")
     hr, mock_gate = _finalize_no_changes(task, tmp_path, gate)
-    assert hr.done_content == "DONE: no changes detected"
+    assert hr.done_content == "WAITING: no changes detected"
     mock_gate.assert_called_once()
+
+
+def test_run_fix_model_failure_with_empty_diff_returns_failed(tmp_path):
+    """Empty diff + model/backend failure (e.g. LiteLLM Hosted_vllmException)
+    must return FAILED with the error detail, never DONE/fixed or WAITING."""
+    from autoswe.harness import coder
+
+    task = make_task()
+    failed_run = RunResult(
+        text="",
+        session_id="sess-err",
+        subtype="error",
+        ok=False,
+        error_message="Hosted_vllmException - Cannot connect to host linux-server2:8080",
+    )
+    with patch("autoswe.harness.coder.runner.run", return_value=failed_run):
+        with patch("autoswe.harness.coder.commit_and_push", return_value=NO_CHANGES_RESULT) as mock_commit:
+            with patch("autoswe.harness.coder.get_merge_conflict_files", return_value=[]):
+                with patch("autoswe.harness.coder.build_mcp_comment_server", return_value={}):
+                    with patch("autoswe.harness.coder._get_branch_head_sha", return_value="abc123"):
+                        hr = coder.run_fix(task, repo_cfg={}, cfg={}, wt=tmp_path)
+    assert hr.done_content.startswith("FAILED:")
+    assert "Hosted_vllmException" in hr.done_content
+    assert "linux-server2:8080" in hr.done_content
+    mock_commit.assert_not_called()
+
+
+def test_empty_diff_waiting_emits_comment_and_blocks_pr():
+    """End-to-end state-machine regression: WAITING: no changes detected parks
+    in non-terminal `waiting` with an explanatory comment, and a subsequent
+    `/pr` is refused rather than opening a PR."""
+    from autoswe.orch.decide import decide
+    from autoswe.orch.emit import emit
+    from autoswe.orch.run import DispatchResult
+    from autoswe.orch.types import (
+        Action,
+        ApiState,
+        NormalizedComment,
+        NormalizedIssue,
+        TaskState,
+        World,
+    )
+    from autoswe.tracking.labels import _map_done_to_status
+
+    assert _map_done_to_status("WAITING: no changes detected", "fix") == "waiting"
+
+    task = TaskState.from_queue("o/r#404", {
+        "id": "o/r#404",
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 404,
+        "title": "Fix bot",
+        "body": "",
+        "base_branch": "master",
+        "autoswe_status": "fixing",
+        "pending_command": "/fix",
+    })
+    api = ApiState(
+        issue=NormalizedIssue(
+            owner="o", repo="r", number=404, title="Fix bot", body="", state="open",
+            labels=("autoswe:fixing",), creator_login="owner",
+        ),
+        comments=(
+            NormalizedComment(id=10, body="/fix", author_login="owner", created_at="2027-01-01T00:00:00Z"),
+        ),
+    )
+    world = World(task=task, api=api, cfg={}, repo_cfg={})
+    action = Action(kind="fix", slug="o/r#404", triggering_comment_id=10)
+    dispatch_result = DispatchResult(done_content="WAITING: no changes detected", session_id="s-1")
+
+    effects = emit(action, dispatch_result, world)
+    status_effects = [e for e in effects if e.kind == "set_status"]
+    comment_effects = [e for e in effects if e.kind == "post_comment"]
+    assert len(status_effects) == 1 and status_effects[0].status == "waiting"
+    assert len(comment_effects) == 1
+    assert "No changes detected" in comment_effects[0].body
+    assert "/pr" in comment_effects[0].body
+
+    # Now the task is resting at `waiting` and the owner posts `/pr`: must be refused.
+    waiting_task = TaskState.from_queue("o/r#404", {
+        "id": "o/r#404",
+        "owner": "o",
+        "repo": "r",
+        "issue_number": 404,
+        "title": "Fix bot",
+        "body": "",
+        "base_branch": "master",
+        "autoswe_status": "waiting",
+        "last_dispatched_command": "/fix",
+        "last_dispatched_command_id": 10,
+    })
+    api_pr = ApiState(
+        issue=NormalizedIssue(
+            owner="o", repo="r", number=404, title="Fix bot", body="", state="open",
+            labels=("autoswe:waiting",), creator_login="owner",
+        ),
+        comments=(
+            NormalizedComment(id=10, body="/fix", author_login="owner", created_at="2027-01-01T00:00:00Z"),
+            NormalizedComment(id=11, body=comment_effects[0].body, author_login="autoswe", created_at="2027-01-01T00:01:00Z"),
+            NormalizedComment(id=12, body="/pr", author_login="owner", created_at="2027-01-01T00:02:00Z"),
+        ),
+    )
+    pr_action = decide(World(task=waiting_task, api=api_pr, cfg={}, repo_cfg={}))
+    assert pr_action.kind == "refused"
+    assert pr_action.refused_command == "/pr"
 
 
 def test_finalize_fix_no_changes_red_suite_null_head_sha(tmp_path):

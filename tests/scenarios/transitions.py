@@ -1810,7 +1810,7 @@ TRANSITIONS: list[dict[str, Any]] = [
             "issue": {"body": "Implement half().\n\n/fix"},
             "queue_task": None,
         },
-        "repos": {"test_command": "echo 'FAIL: 1 failed, 1 passed' && exit 1"},
+        "repos": {"test_gate": True, "test_command": "echo 'FAIL: 1 failed, 1 passed' && exit 1"},
         "claude_responses": [
             {"text": "DONE_SUMMARY\tImplemented half()\tdef5678", "session_id": "s-fix-42", "subtype": "success"},
         ],
@@ -3460,7 +3460,7 @@ TRANSITIONS: list[dict[str, Any]] = [
                 "test_failure_detail": "suite failing (exit 1)",
             },
         },
-        "repos": {"test_command": "echo 'FAIL: 1 failed, 1 passed' && exit 1"},
+        "repos": {"test_gate": True, "test_command": "echo 'FAIL: 1 failed, 1 passed' && exit 1"},
         "claude_responses": [
             {"text": "The flag is already red; making the canary pass would require touching tests/, which the issue forbids. No changes made.", "session_id": "s-fix-resumed", "subtype": "success"},
         ],
