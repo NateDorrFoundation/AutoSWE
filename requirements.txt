@@ -5,7 +5,7 @@
 # covers Opus 5 (CLI >=v2.1.219) and CLAUDE_CODE_ENABLE_TODO_TOOLS (v2.1.233).
 # No upper cap: the Python package is still on the 0.2.x line (the
 # 0.2.x -> 0.3.142 jump is the TypeScript package).
-claude-agent-sdk>=0.2.203
+claude-agent-sdk>=0.2.205
 # Matches the mcp 2.x line used by CI and the MCP comment servers
 # (which still keep a 1.x fallback branch for backward compatibility).
 mcp>=2.4.1,<3
